@@ -17,22 +17,41 @@ A Three.js 3D office that simulates a hierarchical multi-agent harness running a
 ## AI providers (Phase 1)
 
 One provider binding per agent: provider, model, base URL, key environment variable and temperature.
-Open the **AI Providers** tab in the right panel, or edit `config/agents.json` (the committed template is
-`config/agents.example.json`). Resolution per agent: agent override → tier default → global default → `DEEPAGENTS_MODEL`.
+Open the **AI Providers** tab in the right panel. Resolution per agent: agent override → tier default →
+global default → `DEEPAGENTS_MODEL`. The header shows the storage target and each row shows its last probe.
 
 Keys never leave the server: copy `.env.example` to `.env`, export the variables it names, and the API only
 reports `configured` plus the last four characters of the key. `POST /api/config/test` runs a one-shot probe
-(completion + tool-calling round trip) for a binding.
+(completion + tool-calling round trip) for a binding and stores the result.
 
     GET  /api/health   GET /api/config   PUT /api/config   POST /api/config/test   GET /api/agents
+    GET  /api/config/export   (or GET /api/config?format=json)   → the same JSON shape as agents.json
 
 Phase 1 stops at configuration: runs still execute on the simulated engine. The agent graph, streaming and
 live runs are Phase 2+ of `docs/deepagents-integration-plan.md`.
 
+## Storage
+
+Bindings, the last capability probe per binding and a `config_audit` trail live in a local SQLite database
+(`data/office.db` by default), accessed through drizzle-orm and `@libsql/client`. Schema and committed SQL
+migrations are in `server/db/`; the server migrates at boot, so `npm run dev` works on a fresh clone.
+
+- `DATABASE_URL` — `file:./data/office.db` by default; `data/` is git-ignored. Turso later means a
+  `libsql://` URL plus `TURSO_AUTH_TOKEN`, with no other code change.
+- On the first boot with an empty `bindings` table, the server imports `config/agents.json` if it exists,
+  otherwise `config/agents.example.json`, and records a `seed`/`import` audit row. It never writes the JSON file.
+- Only `apiKeyEnv` variable names are stored. `configured` and `keyHint` are computed from `process.env` at
+  read time, so no key material reaches the database or any `/api/*` response.
+
+      npm run db:generate   # regenerate SQL after editing server/db/schema.ts
+      npm run db:migrate    # apply committed migrations to DATABASE_URL
+
 ## Layout
     src/sim/    pure logic: org, nav, analyze (request -> stories), engine (workflow), playbook (md/feature/spec/zip)
     src/view/   Three.js scene, UI, markdown renderer
-    server/     TypeScript API: provider catalog, config store, binding registry, model factory, probe
-    config/     agents.example.json (committed template); agents.json is written at runtime and ignored
+    server/     TypeScript API: provider catalog, SQLite config store, binding registry, model factory, probe
+    server/db/  drizzle schema, committed migrations, client and repository
+    config/     agents.example.json (committed seed); agents.json is an optional import, never written
     tests/      engine.spec.js (16 logic tests), office.spec.js (5 browser tests),
-                providers.spec.js (14 server/API tests), providers-ui.spec.js (4 browser tests)
+                providers.spec.js (14 server/API tests), db.spec.js (8 persistence tests),
+                providers-ui.spec.js (4 browser tests)
