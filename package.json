@@ -1,0 +1,23 @@
+{
+  "name": "3d-office-deepagents",
+  "version": "1.0.0",
+  "description": "3D multi-agent enterprise SDLC office simulator",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "serve": "node serve.mjs",
+    "test": "npm run build && playwright test",
+    "test:headed": "npm run build && playwright test --headed"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@playwright/test": "^1.65.2",
+    "esbuild": "^0.28.2",
+    "three": "^0.187.0"
+  },
+  "type": "module"
+}
