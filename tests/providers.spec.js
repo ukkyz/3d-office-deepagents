@@ -2,17 +2,19 @@
 // No network: the only socket is a local OpenAI-compatible mock on 127.0.0.1.
 import { test, expect } from '@playwright/test';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { app } from '../server/index.ts';
 import { AGENT_BY_ID, AGENTS } from '../src/sim/org.js';
+import { closeDb, openDb } from '../server/db/client.ts';
+import { readBindings } from '../server/db/repository.ts';
 import { resolveBinding } from '../server/llm/registry.ts';
 import { PROVIDER_IDS, PROVIDERS } from '../server/llm/providers.ts';
-import { parseConfig, CONFIG_FILE } from '../server/config/store.ts';
+import { parseConfig } from '../server/config/store.ts';
 
 const DIR = mkdtempSync(join(tmpdir(), 'ai-config-'));
-process.env.DEEPAGENTS_CONFIG_DIR = DIR;
+process.env.DATABASE_URL = `file:${join(DIR, 'test.db')}`;
 
 const JSON_HEADERS = { 'content-type': 'application/json' };
 const getJson = async (path) => (await app.request(path)).json();
@@ -27,9 +29,10 @@ const SECRETS = {
 };
 
 test.beforeAll(() => Object.assign(process.env, SECRETS));
-test.afterAll(() => {
+test.afterAll(async () => {
   for (const path of Object.keys(SECRETS)) delete process.env[path];
   delete process.env.DEEPAGENTS_MODEL;
+  await closeDb();
 });
 
 test.describe('binding resolution', () => {
@@ -140,17 +143,19 @@ test.describe('catalog and schema validation', () => {
     const good = { default: { provider: 'openai', model: 'gpt-4.1-mini', apiKeyEnv: 'OPENAI_API_KEY' }, agents: { aria: { provider: 'anthropic', model: 'claude-opus-4-6' } } };
     const put = await putJson('/api/config', good);
     expect(put.status).toBe(200);
-    expect(JSON.parse(readFileSync(join(DIR, CONFIG_FILE), 'utf8')).agents.aria.model).toBe('claude-opus-4-6');
+    const db = await openDb();
+    expect((await readBindings(db)).agents.aria.model).toBe('claude-opus-4-6');
 
     const config = await getJson('/api/config');
     expect(config.source).toBe('file');
+    expect(config.storage).toBe('sqlite');
     expect(config.agents.find((a) => a.id === 'aria')).toMatchObject({ provider: 'anthropic', source: 'agent', apiKeyEnv: 'ANTHROPIC_API_KEY' });
 
-    const before = readFileSync(join(DIR, CONFIG_FILE), 'utf8');
+    const before = JSON.stringify(await readBindings(db));
     const bad = await putJson('/api/config', { default: { provider: 'nope', model: 'x' } });
     expect(bad.status).toBe(400);
     expect((await bad.json()).error).toMatch(/invalid provider configuration/);
-    expect(readFileSync(join(DIR, CONFIG_FILE), 'utf8')).toBe(before);
+    expect(JSON.stringify(await readBindings(db))).toBe(before);
   });
 });
 
