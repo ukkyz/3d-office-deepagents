@@ -11,6 +11,8 @@
     "dev": "tsx server/index.ts",
     "start": "tsx server/index.ts",
     "typecheck": "tsc --noEmit -p server/tsconfig.json",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx server/db/migrate.ts",
     "test": "npm run build && playwright test",
     "test:headed": "npm run build && playwright test --headed"
   },
@@ -22,8 +24,10 @@
     "@langchain/core": "^1.5.2",
     "@langchain/langgraph": "^1.7.7",
     "@langchain/openai": "^1.8.6",
+    "@libsql/client": "^0.18.0",
     "@playwright/test": "^1.65.2",
     "deepagents": "^1.17.1",
+    "drizzle-orm": "^1.0.0-rc.6",
     "esbuild": "^0.28.2",
     "hono": "^4.13.23",
     "langchain": "^1.6.10",
@@ -33,6 +37,7 @@
   "type": "module",
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "drizzle-kit": "^1.0.0-rc.6",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },

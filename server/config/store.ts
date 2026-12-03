@@ -1,8 +1,9 @@
-// Provider bindings on disk. config/agents.json is operator state (git-ignored);
-// config/agents.example.json is the committed template and the fallback.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+// Provider bindings live in SQLite. config/agents.json is seed/import material only
+// (git-ignored operator state); config/agents.example.json is the committed template.
+import { resolve } from "node:path";
 import { z } from "zod";
+import { displayDatabaseUrl, openDb, type Db } from "../db/client.js";
+import { latestAudit, readBindings, replaceBindings, seedIfEmpty } from "../db/repository.js";
 import { PROVIDER_IDS, PROVIDER_BY_ID, type ProviderId } from "../llm/providers.js";
 
 export const CONFIG_FILE = "agents.json";
@@ -43,7 +44,7 @@ export type AgentConfig = z.infer<typeof configSchema>;
 
 export class ConfigError extends Error {}
 
-/** Directory holding the bindings; tests point DEEPAGENTS_CONFIG_DIR at a temporary folder. */
+/** Directory holding seed/import files; tests point DEEPAGENTS_CONFIG_DIR at a temporary folder. */
 export function configDir(): string {
   return resolve(process.env.DEEPAGENTS_CONFIG_DIR || "config");
 }
@@ -58,40 +59,49 @@ export function parseConfig(value: unknown): AgentConfig {
   return parsed.data;
 }
 
-export type LoadedConfig = { config: AgentConfig; source: "file" | "example" | "empty"; path: string; warnings: string[] };
+export type LoadedConfig = {
+  config: AgentConfig;
+  source: "file" | "example" | "empty";
+  path: string;
+  warnings: string[];
+};
 
-export function loadConfig(dir = configDir()): LoadedConfig {
-  const wanted = join(dir, CONFIG_FILE);
-  const example = join(dir, EXAMPLE_FILE);
-  if (existsSync(wanted)) {
-    try {
-      return { config: parseConfig(JSON.parse(readFileSync(wanted, "utf8"))), source: "file", path: wanted, warnings: [] };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const fallback = readExample(example);
-      return {
-        ...fallback,
-        warnings: [`${wanted} is unusable (${message}); ${fallback.source === "example" ? "using the example file" : "starting empty"}`],
-      };
-    }
+const seedRuns = new WeakMap<Db, Promise<void>>();
+
+function ensureSeeded(db: Db, dir?: string): Promise<void> {
+  let run = seedRuns.get(db);
+  if (!run) {
+    run = seedIfEmpty(db, { dir }).catch((err) => {
+      seedRuns.delete(db);
+      throw err;
+    });
+    seedRuns.set(db, run);
   }
-  return readExample(example);
+  return run;
 }
 
-function readExample(example: string): LoadedConfig {
-  if (!existsSync(example)) return { config: {}, source: "empty", path: example, warnings: [] };
-  try {
-    return { config: parseConfig(JSON.parse(readFileSync(example, "utf8"))), source: "example", path: example, warnings: [] };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { config: {}, source: "empty", path: example, warnings: [`${example} is unusable (${message}); starting empty`] };
-  }
+/** Reads the binding set from SQLite, seeding it on first use. */
+export async function loadConfig(dir?: string): Promise<LoadedConfig> {
+  const db = await openDb();
+  await ensureSeeded(db, dir);
+  const [config, audit] = await Promise.all([readBindings(db), latestAudit(db)]);
+  return {
+    config,
+    source: audit?.summary.source ?? "empty",
+    path: audit?.summary.path ?? displayDatabaseUrl(),
+    warnings: audit?.summary.warnings ?? [],
+  };
 }
 
-/** Validates and writes config/agents.json (creating the directory if needed). */
-export function saveConfig(value: unknown, dir = configDir()): AgentConfig {
+/** Validates and replaces the binding set; the previous JSON write is now a DB transaction. */
+export async function saveConfig(value: unknown, dir?: string): Promise<AgentConfig> {
   const config = parseConfig(value);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, CONFIG_FILE), JSON.stringify(config, null, 2) + "\n");
+  const db = await openDb();
+  await ensureSeeded(db, dir);
+  await replaceBindings(db, config, {
+    action: "put",
+    actor: "operator",
+    summary: { source: "file", path: displayDatabaseUrl() },
+  });
   return config;
 }
