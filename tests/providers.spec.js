@@ -231,6 +231,9 @@ test.describe('capability probe', () => {
     expect((await postJson('/api/config/test', { agentId: 'nobody' })).status).toBe(404);
     expect((await postJson('/api/config/test', { binding: { provider: 'bedrock', model: 'x' } })).status).toBe(400);
     expect((await postJson('/api/config/test', {})).status).toBe(400);
+    const partial = await postJson('/api/config/test', { binding: { provider: 'openai-compatible' } });
+    expect(partial.status).toBe(400);
+    expect((await partial.json()).error).toMatch(/invalid binding/);
   });
 });
 

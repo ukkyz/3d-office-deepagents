@@ -4,7 +4,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ConfigError, loadConfig, saveConfig } from "./config/store.js";
+import { bindingSchema, ConfigError, loadConfig, saveConfig } from "./config/store.js";
 import { PROVIDERS, PROVIDER_BY_ID } from "./llm/providers.js";
 import { allAgentStatuses, anyConfigured, resolveBinding, type AgentStatus } from "./llm/registry.js";
 import { probeBinding } from "./llm/probe.js";
@@ -121,7 +121,12 @@ app.post("/api/config/test", async (c) => {
   if (merged.provider && !PROVIDER_BY_ID[merged.provider as keyof typeof PROVIDER_BY_ID]) {
     return c.json({ ok: false, error: `unknown provider "${String(merged.provider)}"` }, 400);
   }
-  const result = await probeBinding(merged as never);
+  const parsed = bindingSchema.safeParse(merged);
+  if (!parsed.success) {
+    const detail = parsed.error.issues.map((i) => `${i.path.join(".") || "binding"}: ${i.message}`).join("; ");
+    return c.json({ ok: false, error: `invalid binding — ${detail}` }, 400);
+  }
+  const result = await probeBinding(parsed.data);
   return c.json({ ...result, agentId: agent?.id ?? null });
 });
 
