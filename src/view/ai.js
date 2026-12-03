@@ -24,6 +24,8 @@ export class AIPanel {
     this.state = 'loading'; // loading | ready | offline
     this.providers = FALLBACK_PROVIDERS;
     this.source = null;
+    this.storage = null;
+    this.storageUrl = null;
     this.warnings = [];
     this.errors = [];
     this.draft = { tiers: {}, agents: {} };
@@ -59,14 +61,18 @@ export class AIPanel {
       this.draft.agents = this.draft.agents || {};
       this.statuses = Object.fromEntries((body.agents || []).map((a) => [a.id, a]));
       this.source = body.source || null;
+      this.storage = body.storage || null;
+      this.storageUrl = body.storageUrl || null;
       this.warnings = body.warnings || [];
       this.configured = Boolean(body.configured);
       this.state = 'ready';
       this.errors = [];
+      this.probes = {};
+      for (const [key, probe] of Object.entries(body.probes || {})) this.probes[key] = this.probeView(probe);
     } catch {
       this.state = 'offline';
+      this.probes = {};
     }
-    this.probes = {};
     this.render();
     this.paintBadges();
     this.ui?.renderMode();
@@ -82,7 +88,7 @@ export class AIPanel {
         return;
       }
       this.errors = [];
-      this.ui?.toast('Provider bindings saved to config/agents.json');
+      this.ui?.toast('Provider bindings saved to sqlite');
       await this.load();
     } catch (err) {
       this.errors = [err.message];
@@ -200,6 +206,7 @@ export class AIPanel {
     shell.innerHTML = `
       <div class="pbbar">
         <span class="badge" data-testid="ai-summary">${configured}/${AGENTS.length} configured</span>
+        <span style="color:var(--mute)" data-testid="ai-storage">${esc(this.storageLabel())}</span>
         <span style="color:var(--mute)" data-testid="ai-source">${esc(this.source || 'file')}</span>
         <span style="flex:1"></span>
         <button id="ai-reload" data-testid="ai-reload">Reload</button>
@@ -254,6 +261,24 @@ export class AIPanel {
         <label>Temperature<input data-k="temperature" type="number" min="0" max="2" step="0.1" value="${b.temperature ?? ''}" placeholder="0"></label>
       </div>
     </div>`;
+  }
+
+  /** Server-side probe row → the same compact state/text the Test button shows. */
+  probeView(probe) {
+    const when = probe.checkedAt ? new Date(probe.checkedAt) : null;
+    const time = when && !Number.isNaN(when.getTime())
+      ? when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : '';
+    const state = probe.ok ? (probe.toolCalling ? 'ok' : 'warn') : 'bad';
+    const text = probe.ok
+      ? `${probe.latencyMs} ms · tools ${probe.toolCalling ? '✓' : '✗'}${time ? ` · ${time}` : ''}`
+      : `${probe.error || 'failed'}${time ? ` · ${time}` : ''}`;
+    return { state, text };
+  }
+
+  storageLabel() {
+    if (!this.storage) return this.source || 'file';
+    return `${this.storage}${this.storageUrl ? ` · ${this.storageUrl}` : ''}`;
   }
 
   paintProbe(scope) {

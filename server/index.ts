@@ -5,6 +5,9 @@ import { Hono } from "hono";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { bindingSchema, ConfigError, loadConfig, saveConfig } from "./config/store.js";
+import { dbStatus, displayDatabaseUrl, migrate, openDb } from "./db/client.js";
+import { readProbes, recordProbe } from "./db/repository.js";
+import type { BindingScope } from "./db/schema.js";
 import { PROVIDERS, PROVIDER_BY_ID } from "./llm/providers.js";
 import { allAgentStatuses, anyConfigured, resolveBinding, type AgentStatus } from "./llm/registry.js";
 import { probeBinding } from "./llm/probe.js";
@@ -57,10 +60,21 @@ function tree(statuses: AgentStatus[]): TreeNode | null {
   return build("aria");
 }
 
-function configView() {
-  const loaded = loadConfig();
+async function configView() {
+  const db = await openDb();
+  const loaded = await loadConfig();
   const agents = allAgentStatuses(loaded.config);
-  return { loaded, agents, configured: anyConfigured(agents) };
+  const probes = await readProbes(db);
+  return { loaded, agents, configured: anyConfigured(agents), probes };
+}
+
+/** Which row a probe belongs to: an agent row, a named scope, or the ad-hoc default. */
+function probeTarget(body: { agentId?: string; scope?: string }, agentId: string | null): { scope: BindingScope; ref: string } {
+  if (agentId) return { scope: "agent", ref: agentId };
+  if (body.scope === "default") return { scope: "default", ref: "" };
+  const match = /^(tier|agent):([A-Za-z0-9_-]+)$/.exec(body.scope ?? "");
+  if (match) return { scope: match[1] as BindingScope, ref: match[2] };
+  return { scope: "default", ref: "" };
 }
 
 export const app = new Hono();
@@ -71,7 +85,7 @@ app.onError((err, c) => {
   return c.json({ ok: false, error: message }, err instanceof ConfigError ? 400 : 500);
 });
 
-app.get("/api/health", (c) =>
+app.get("/api/health", async (c) =>
   c.json({
     ok: true,
     name: "3d-office-deepagents",
@@ -80,28 +94,36 @@ app.get("/api/health", (c) =>
     node: process.version,
     uptimeSec: Math.round(process.uptime()),
     phase: 1,
+    db: await dbStatus(),
   }),
 );
 
-app.get("/api/config", (c) => {
-  const { loaded, agents, configured } = configView();
+app.get("/api/config", async (c) => {
+  const { loaded, agents, configured, probes } = await configView();
+  if (c.req.query("format") === "json") return c.json(loaded.config);
   return c.json({
     ok: true,
     source: loaded.source,
+    storage: "sqlite",
+    storageUrl: displayDatabaseUrl(),
+    path: loaded.path,
     warnings: loaded.warnings,
     providers: PROVIDERS,
     config: loaded.config,
     agents,
     configured,
+    probes,
     liveRuns: false, // the agent graph arrives in Phase 2
   });
 });
+
+app.get("/api/config/export", async (c) => c.json((await loadConfig()).config));
 
 app.put("/api/config", async (c) => {
   const body = await c.req.json().catch(() => undefined);
   if (body === undefined) return c.json({ ok: false, error: "expected a JSON body" }, 400);
   try {
-    const config = saveConfig(body);
+    const config = await saveConfig(body);
     const agents = allAgentStatuses(config);
     return c.json({ ok: true, config, agents, configured: anyConfigured(agents) });
   } catch (err) {
@@ -111,12 +133,17 @@ app.put("/api/config", async (c) => {
 });
 
 app.post("/api/config/test", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { agentId?: string; binding?: Record<string, unknown> };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    agentId?: string;
+    binding?: Record<string, unknown>;
+    scope?: string;
+  };
   const agent = body.agentId ? AGENT_BY_ID[body.agentId] : undefined;
   if (body.agentId && !agent) return c.json({ ok: false, error: `unknown agent "${body.agentId}"` }, 404);
   if (!agent && !body.binding) return c.json({ ok: false, error: "expected an agentId or a binding to test" }, 400);
 
-  const resolved = agent ? resolveBinding(agent, loadConfig().config) : null;
+  const db = await openDb();
+  const resolved = agent ? resolveBinding(agent, (await loadConfig()).config) : null;
   const merged = { ...(resolved?.binding ?? {}), ...(body.binding ?? {}) };
   if (merged.provider && !PROVIDER_BY_ID[merged.provider as keyof typeof PROVIDER_BY_ID]) {
     return c.json({ ok: false, error: `unknown provider "${String(merged.provider)}"` }, 400);
@@ -127,11 +154,13 @@ app.post("/api/config/test", async (c) => {
     return c.json({ ok: false, error: `invalid binding — ${detail}` }, 400);
   }
   const result = await probeBinding(parsed.data);
+  const target = probeTarget(body, agent?.id ?? null);
+  await recordProbe(db, target.scope, target.ref, result);
   return c.json({ ...result, agentId: agent?.id ?? null });
 });
 
-app.get("/api/agents", (c) => {
-  const { agents, configured } = configView();
+app.get("/api/agents", async (c) => {
+  const { agents, configured } = await configView();
   return c.json({ ok: true, count: AGENTS.length, configured, agents, tree: tree(agents) });
 });
 
@@ -144,7 +173,8 @@ app.notFound((c) => {
 
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
 if (isMain) {
-  const { loaded, agents } = configView();
+  await migrate();
+  const { loaded, agents } = await configView();
   for (const warning of loaded.warnings) console.warn("[config]", warning);
   serve({ fetch: app.fetch, port: PORT, hostname: "0.0.0.0" }, (info) => {
     console.log(`office + api on http://localhost:${info.port}  (config: ${loaded.source}, ${agents.filter((a) => a.configured).length}/${agents.length} agents configured)`);
