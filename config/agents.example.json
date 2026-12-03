@@ -1,0 +1,23 @@
+{
+  "default": {
+    "provider": "openai-compatible",
+    "model": "gpt-4.1-mini",
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKeyEnv": "OPENAI_API_KEY",
+    "temperature": 0
+  },
+  "tiers": {
+    "0": { "provider": "anthropic", "model": "claude-sonnet-4-6", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+    "2": {
+      "provider": "openai-compatible",
+      "model": "qwen2.5-coder:32b",
+      "baseUrl": "http://localhost:11434/v1",
+      "apiKeyEnv": "OLLAMA_API_KEY"
+    }
+  },
+  "agents": {
+    "aria": { "provider": "anthropic", "model": "claude-opus-4-6", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+    "joko": { "provider": "openai-compatible", "model": "deepseek-chat", "baseUrl": "https://api.deepseek.com/v1", "apiKeyEnv": "DEEPSEEK_API_KEY" },
+    "fajar": { "provider": "openai-compatible", "model": "llama-3.3-70b-versatile", "baseUrl": "https://api.groq.com/openai/v1", "apiKeyEnv": "GROQ_API_KEY" }
+  }
+}

@@ -79,6 +79,23 @@ pre{margin:0;padding:10px;background:#070c16;border:1px solid var(--line);border
 .gate-tag{font:700 12px var(--mono);background:#1a1100e6;color:var(--amber);border:1px solid var(--amber);border-radius:8px;padding:4px 10px;pointer-events:none}
 #toast{position:absolute;bottom:60px;left:50%;transform:translateX(-50%);background:#12203a;border:1px solid var(--cyan);padding:7px 14px;border-radius:10px;display:none;z-index:9}
 #nowebgl{position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:var(--mute);text-align:center;padding:40px}
+/* AI Providers panel + live-mode switch */
+.aihint{color:var(--mute);font-size:11px;margin:0 0 10px}
+.airow{border:1px solid var(--line);border-radius:10px;padding:8px;margin-bottom:8px;background:#0e1830}
+.aihead{display:flex;gap:6px;align-items:center;font-size:12px;margin-bottom:6px;flex-wrap:wrap}
+.aihead .src{font:10px var(--mono);color:var(--mute);border:1px solid var(--line);border-radius:999px;padding:1px 6px}
+.aihead .probe{font:10.5px var(--mono);color:var(--mute);max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.aihead .probe.busy{color:var(--mute)}.aihead .probe.warn{color:var(--amber)}.aihead .probe.bad{color:var(--red)}
+.aigrid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.aigrid label{margin:0;font-size:10px;color:var(--mute)}
+.aigrid .full{grid-column:1/-1}
+.aigrid input,.aigrid select{padding:4px 6px;font-size:11.5px;margin-top:2px}
+.ainotice{border:1px solid var(--amber);border-radius:10px;padding:8px 10px;color:var(--amber);font-size:11.5px;margin-bottom:10px}
+.ainotice.bad{border-color:var(--red);color:var(--red)}
+.mb{font:10px var(--mono);color:var(--cyan);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-left:6px}
+.mb[data-ok="0"]{color:var(--mute)}
+#mode-note{color:var(--mute);font-size:10.5px;margin-top:6px}
+#mode-note[data-state=ready]{color:var(--green)}
 @media(max-width:1000px){#pipeline{display:none}#left{width:260px}}
 </style>
 </head>
@@ -117,6 +134,11 @@ pre{margin:0;padding:10px;background:#070c16;border:1px solid var(--line);border
       <button id="btn-ff" data-testid="btn-ff" disabled>Skip to end</button>
       <button id="btn-reset" data-testid="btn-reset">Reset</button>
     </div>
+    <div class="speed" data-testid="mode-switch"><span>Mode</span>
+      <button data-mode="sim" class="on" data-testid="mode-sim">Simulated</button>
+      <button data-mode="live" data-testid="mode-live" disabled>Live AI</button>
+    </div>
+    <div id="mode-note" data-testid="mode-note">Checking for an AI provider server…</div>
     <div class="speed" data-testid="speed"><span>Speed</span>
       <button data-speed="1" data-testid="speed-1">1×</button><button data-speed="2" data-testid="speed-2">2×</button><button data-speed="4" class="on" data-testid="speed-4">4×</button><button data-speed="8" data-testid="speed-8">8×</button><button data-speed="16" data-testid="speed-16">16×</button>
     </div>
@@ -130,6 +152,7 @@ pre{margin:0;padding:10px;background:#070c16;border:1px solid var(--line);border
       <button data-tab="scenario" data-testid="tab-scenario">Scenario</button>
       <button data-tab="log" data-testid="tab-log">Log</button>
       <button data-tab="org" data-testid="tab-org">Org</button>
+      <button data-tab="providers" data-testid="tab-providers">AI Providers</button>
     </div>
     <section class="pane on" id="pane-playbook" data-testid="panel-playbook">
       <div class="pbbar"><span class="badge" data-testid="playbook-version">v0.0</span><span style="color:var(--mute)" id="pb-sub">waiting for a request</span>
@@ -158,6 +181,7 @@ pre{margin:0;padding:10px;background:#070c16;border:1px solid var(--line);border
       <div id="log" data-testid="log-list"></div>
     </section>
     <section class="pane" id="pane-org" data-testid="panel-org"><div class="tree" id="org-tree" data-testid="org-tree"></div></section>
+    <section class="pane" id="pane-providers" data-testid="panel-providers"><div id="ai-shell" data-testid="ai-panel"></div></section>
   </aside>
 
   <aside id="agentcard" class="panel" data-testid="agent-card"></aside>

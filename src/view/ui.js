@@ -2,6 +2,7 @@ import { PHASES } from '../sim/engine.js';
 import { AGENTS, AGENT_BY_ID, ZONES, directReports } from '../sim/org.js';
 import { makeZip } from '../sim/playbook.js';
 import { renderMd } from './md.js';
+import { AIPanel } from './ai.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -23,6 +24,8 @@ export class UI {
     this.scKind = 'spec';
     this.logFilter = 'all';
     this.selected = null;
+    this.mode = 'sim';
+    this.ai = new AIPanel(this);
     this.buildPipeline();
     this.buildExamples();
     this.buildCamDock();
@@ -31,6 +34,8 @@ export class UI {
     this.subscribe();
     this.renderTests();
     this.status();
+    this.renderMode();
+    this.ai.load();
   }
 
   toast(msg) {
@@ -84,7 +89,7 @@ export class UI {
     const render = (id, depth) => {
       const a = AGENT_BY_ID[id];
       const st = this.engine.agentMap[id];
-      return `<div class="n ind${depth}" data-agent="${id}" data-testid="org-${id}"><span class="d" style="background:${hex(ZONES[a.zone].color)}"></span><b>${a.name}</b><span style="color:var(--mute)">${a.role}</span><span class="st2" data-st="${id}">${st.state}</span></div>` +
+      return `<div class="n ind${depth}" data-agent="${id}" data-testid="org-${id}"><span class="d" style="background:${hex(ZONES[a.zone].color)}"></span><b>${a.name}</b><span style="color:var(--mute)">${a.role}</span><span class="mb" data-ai-model="${id}" data-testid="model-${id}">${this.ai ? this.ai.badgeText(id) : 'sim'}</span><span class="st2" data-st="${id}">${st.state}</span></div>` +
         directReports(id).map((c) => render(c, Math.min(depth + 1, 2))).join('');
     };
     el.innerHTML = render('aria', 0);
@@ -118,6 +123,7 @@ export class UI {
       <div class="kv"><span>State</span><b data-testid="card-state">${s.state}</b></div>
       <div class="kv"><span>Task</span><b style="text-align:right;max-width:190px">${s.bubble || '—'}</b></div>
       <div class="kv"><span>Reports to</span><b>${boss}</b></div>
+      <div class="kv"><span>AI model</span><b style="text-align:right;max-width:190px" data-testid="card-model">${this.ai ? this.ai.modelText(a.id) : 'simulated'}</b></div>
       <div class="kv"><span>Direct reports</span><b style="text-align:right;max-width:190px">${reps}</b></div>
       <div class="kv"><span>Artifacts produced</span><b>${s.produced}</b></div>`;
     $('#card-x').onclick = () => { this.selected = null; c.style.display = 'none'; };
@@ -152,6 +158,7 @@ export class UI {
       $$('#log-filters button').forEach((x) => x.classList.toggle('on', x === b));
       this.renderLog();
     }));
+    $$('[data-mode]').forEach((b) => (b.onclick = () => this.setMode(b.dataset.mode)));
     $('#copy-playbook').onclick = () => this.copy(this.engine.markdown, 'Playbook markdown');
     $('#copy-scenario').onclick = () => this.copy($('#scenario-code').textContent, 'Scenario');
     $('#dl-zip').onclick = () => this.downloadZip();
@@ -268,6 +275,35 @@ export class UI {
     $('#dl-zip').disabled = e.status === 'idle' || !e.run;
     for (const id of ['#req-title', '#req-details', '#req-iterations', '#req-seed', '#req-inject']) $(id).disabled = running;
     $$('#type-seg button').forEach((b) => (b.disabled = running));
+  }
+
+  setMode(mode) {
+    if (mode === 'live' && !(this.ai && this.ai.state === 'ready' && this.ai.configured)) return;
+    this.mode = mode;
+    $$('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
+    if (mode === 'live') this.toast('Live AI is configured — runs still use the simulated engine until the agent graph ships (Phase 2).');
+    this.renderMode();
+  }
+
+  renderMode() {
+    const live = $('[data-mode=live]');
+    const note = $('#mode-note');
+    if (!live || !note) return;
+    const ready = this.ai?.state === 'ready';
+    const loading = this.ai?.state === 'loading';
+    const configured = Boolean(this.ai?.configured);
+    live.disabled = !ready || !configured;
+    live.title = live.disabled ? 'Configure at least one agent key in the AI Providers tab first' : 'Switch the run driver to real models (Phase 2)';
+    if (!configured) this.mode = 'sim';
+    $$('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === this.mode));
+    note.textContent = loading
+      ? 'Checking for an AI provider server…'
+      : !ready
+        ? 'Static mode: the /api server is not running, so the office stays simulated.'
+        : !configured
+          ? 'Live AI is off: no agent has a working key yet — bind one in the AI Providers tab.'
+          : 'Live AI is configured; runs still use the simulated engine until the agent graph ships (Phase 2).';
+    note.dataset.state = configured ? 'ready' : 'off';
   }
 
   tickStatus() {

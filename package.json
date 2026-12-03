@@ -8,6 +8,9 @@
   "scripts": {
     "build": "node build.mjs",
     "serve": "node serve.mjs",
+    "dev": "tsx server/index.ts",
+    "start": "tsx server/index.ts",
+    "typecheck": "tsc --noEmit -p server/tsconfig.json",
     "test": "npm run build && playwright test",
     "test:headed": "npm run build && playwright test --headed"
   },
@@ -15,9 +18,25 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@langchain/core": "^1.5.2",
+    "@langchain/langgraph": "^1.7.7",
+    "@langchain/openai": "^1.8.6",
     "@playwright/test": "^1.65.2",
+    "deepagents": "^1.17.1",
     "esbuild": "^0.28.2",
-    "three": "^0.187.0"
+    "hono": "^4.13.23",
+    "langchain": "^1.6.10",
+    "three": "^0.187.0",
+    "zod": "^4.6.7"
   },
-  "type": "module"
+  "type": "module",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }
