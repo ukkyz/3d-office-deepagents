@@ -99,6 +99,3 @@ export function providerOrThrow(id: ProviderId): ProviderInfo {
   if (!p) throw new Error(`unknown provider "${id}" — expected one of ${PROVIDER_IDS.join(", ")}`);
   return p;
 }
-
-/** Capabilities deepagents needs from a chat model. Shown in the UI next to each binding. */
-export const REQUIRED_CAPABILITIES = ["tool-calling", "streaming"] as const;
