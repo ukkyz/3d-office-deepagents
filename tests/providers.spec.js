@@ -208,8 +208,9 @@ test.describe('capability probe', () => {
       binding: { provider: 'openai-compatible', model: 'mock-model', baseUrl: 'http://127.0.0.1:9/v1', apiKeyEnv: 'KEY_THAT_IS_NOT_SET' },
     });
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: false, configured: false });
-    expect((await (await postJson('/api/config/test', { binding: { provider: 'openai-compatible', model: 'm', baseUrl: 'http://127.0.0.1:9/v1', apiKeyEnv: 'KEY_THAT_IS_NOT_SET' } })).json()).error).toMatch(/KEY_THAT_IS_NOT_SET/);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: false, configured: false, toolCalling: false });
+    expect(body.error).toMatch(/KEY_THAT_IS_NOT_SET is not set/);
   });
 
   test('a rejecting endpoint comes back as ok:false with the provider message', async () => {
