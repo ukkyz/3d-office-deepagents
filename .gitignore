@@ -3,6 +3,9 @@ runs/
 .env
 .env.local
 
+# Local SQLite database (bindings, probes, audit); migrations are committed
+data/
+
 # Runtime-written provider bindings (the committed template is config/agents.example.json)
 config/agents.json
 
