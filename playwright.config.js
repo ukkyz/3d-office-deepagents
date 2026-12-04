@@ -11,7 +11,14 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: [['list']],
-  webServer: { command: 'npm run start', port: 3000, reuseExistingServer: true },
+  // RUNS_UI_RESERVED is set by tests/runs-ui.spec.js so the production server
+  // reads the same temporary run store the test seeded.
+  webServer: {
+    command: 'npm run start',
+    port: 3000,
+    reuseExistingServer: true,
+    env: process.env.RUNS_UI_RESERVED ? { DEEPAGENTS_RUNS_DIR: process.env.RUNS_UI_RESERVED } : {},
+  },
   use: {
     baseURL: 'http://localhost:3000',
     viewport: { width: 1440, height: 860 },

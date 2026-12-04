@@ -6,6 +6,8 @@ A Three.js 3D office and a Next.js operations console for a hierarchical multi-a
 - Submit a request: the agents run Intake → Requirements → Design → [Test(RED) → Build(GREEN) → Verify → Security] × N iterations → Release → Operate, with gates G1, G2, G3.n and G4.
 - The **Playbook Keeper** maintains a living markdown playbook (charter, RACI, requirements, ADRs, iteration log, traceability, gates, defects, risks, release and change log).
 - Tests are authored *before* implementation: a Gherkin feature and a Playwright spec are generated from the acceptance criteria and grow each iteration. Download the bundle (.zip) and run it against your app with `BASE_URL=... npx playwright test`.
+- **Real runs pause at gates** (Phase 4): G1 Requirements, G2 Design, G3.n Iteration exit and G4 Go/No-Go are human-in-the-loop checkpoints backed by LangGraph `interrupt()` + a checkpointer. Operators approve or reject from `/runs`, the API or the CLI.
+- **Every real run produces artifacts** (Phase 5): `requirements`, `acceptance-criteria`, `architecture`, `test-results`, `security-findings` and `phase-output` land validated in `runs/<runId>/artifacts/`, and a playbook generator renders `PLAYBOOK.md`, a `.feature`, a Playwright `.spec.js` and a downloadable ZIP bundle.
 
 ## Run
 
@@ -46,7 +48,40 @@ Keys never leave the server: copy `.env.example` to `.env`, export the variables
     GET    /api/traces/:id              one full trace
     DELETE /api/traces                  clear the trace history
 
-Phase 1 stops at configuration: runs still execute on the simulated engine. The agent graph, streaming and live runs are Phase 2+ of `docs/deepagents-integration-plan.md`.
+Phases 4 and 5 add the gate (human-in-the-loop) and artifact/playbook runtime. Phase 3 (live SSE streaming into the 3D office) is still on the roadmap in `docs/deepagents-integration-plan.md`; the scripted office engine is untouched and remains the offline demo.
+
+## Delivery runs, gates and artifacts (Phases 4–5)
+
+A real run is one LangGraph state machine (`lib/server/agents/run-graph.ts`): every SDLC phase executes through the DeepAgents hierarchy built by `graph.ts`, and each gate node calls `interrupt()`. The runner persists each phase and gate transition to `run.json` + `trace.jsonl`, so a decision is accepted even after a process restart (the graph is rebuilt from the persisted phase index).
+
+    runs/<runId>/
+      run.json                  run status, gates (pending/awaiting_approval/approved/rejected), phases, checkpoints
+      trace.jsonl               append-only event log (key material redacted)
+      artifacts/*.json          validated SDLC artifacts (see CORE_ARTIFACT_KINDS in schemas.ts)
+      playbook/                 PLAYBOOK.md, *.feature, *.spec.js, playwright.config.js, bundle.zip
+
+Gate ids mirror the delivery workflow: `G1` Requirements Review, `G2` Design Review, `G3.<n>` Iteration Exit, `G4` Go / No-Go. A rejection sends the phase back to rework while the review budget (`--max-gate-attempts`, default 3) lasts; exhausting it fails the run cleanly. A gate only pauses while it is `awaiting_approval`; `approved` and `rejected` are terminal for that attempt and the full decision history (reviewer, decision, note, timestamp) is append-only.
+
+    GET    /api/runs                          list runs: status, gate register, artifact counts
+    POST   /api/runs                          { title, requestType?, iterations?, autoApprove?, dryRun? } → run paused at its first gate
+    GET    /api/runs/:id                      run metadata, gates, phases, artifacts, trace tail
+    POST   /api/runs/:id/gate                 { gateId?, decision: "approve"|"reject", note?, reviewer? }
+    GET    /api/runs/:id/artifacts            validated artifacts + rendered PLAYBOOK/feature/spec
+    GET    /api/runs/:id/bundle               ZIP (PLAYBOOK.md, Gherkin, Playwright spec + config, manifest)
+
+No key material reaches `run.json`, `trace.jsonl`, artifacts, the API responses or the ZIP; errors are redacted before they are persisted or thrown.
+
+### CLI
+
+    npm run agent -- "e-Faktur tax invoice module" --iterations 2     # pauses at G1
+    npm run agent -- approve <runId> G1 --note "scope frozen" --reviewer "product.owner"
+    npm run agent -- reject  <runId> G2 --note "NFRs incomplete"
+    npm run agent -- "Demo request" --auto-approve                    # headless: every gate auto-approved
+    npm run agent -- list [--status awaiting_approval] [--json]
+    npm run agent -- status <runId> [--json]
+    npm run agent -- bundle <runId> [--out ./dist]
+
+`--auto-approve` records each gate with the `auto-approve` reviewer, so an unattended demo still leaves a complete gate register. `DEEPAGENTS_RUNS_DIR` relocates the run store (tests and CI use a temporary directory).
 
 ## Storage
 
@@ -66,6 +101,7 @@ The console pages and the 3D office are one Next.js App Router application and s
 - **AI API traces** (`/traces`) — every outbound model call with request headers, request body, response and prompt/completion/total tokens. Authorization and other key headers are stored as `[redacted]`.
 - **3D office editor** (`/office`) — edit room names, positions, colours and agent roles/tiers/reporting lines. The 20 agent ids and nine zone ids stay fixed; the layout is stored in `office_config`, applied server-side and loaded by the 3D office.
 - **Context** (`/context`) — Mermaid diagram of how an agent's binding, system prompt, tools and run input become one provider request.
+- **Runs & gates** (`/runs`) — every real run with its gate register. Approve or reject a pending gate (reviewer + note), inspect each artifact, preview the generated `PLAYBOOK.md`, Gherkin and Playwright spec, follow the phase log and trace, and download the ZIP bundle.
 - **Workflow** (`/workflow`) — Mermaid diagrams of the delivery lifecycle, its gates, and the Phase 0–7 integration roadmap.
 
 ## Layout
@@ -77,7 +113,8 @@ The console pages and the 3D office are one Next.js App Router application and s
     lib/office/sim/     pure browser-safe simulation: org, nav, analysis, engine, playbook, ZIP
     lib/office/view/    Three.js scene, command-center UI, provider panel, markdown renderer
     lib/server/         server-only config, context, provider registry/factory/probe, tracing, workflow
+    lib/server/agents/  run controller, gated LangGraph, gate plan, DeepAgents hierarchy, artifacts, playbook, CLI
     lib/server/db/      Drizzle schema, migrations, client, repository and migration CLI
     config/             agents.example.json (committed seed); agents.json is an optional import
-    tests/              Playwright API/logic specs and browser tests for the office and providers
+    tests/              Playwright API/logic specs and browser tests for the office, providers and runs
     docs/               Deep Agents integration roadmap (historical plan plus future phases)

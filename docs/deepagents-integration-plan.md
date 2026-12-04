@@ -3,7 +3,9 @@
 > Proposal · 2026-12-03 · target `deepagents@1.17.1` (LangChain 1.6.x / LangGraph 1.6+)
 > Scope: turn the scripted 3D office into a real multi-agent harness where **every one of the 20 agents can run on its own AI provider, model, endpoint and key**.
 >
-> **Implementation note (2026-12-04):** Phases 0–1 and the operator console now run in one Next.js App Router application. The legacy `src/`, `server/`, `web/`, `dist/`, Hono, esbuild and standalone-static-server paths mentioned below are historical; current source lives in `app/`, `components/` and `lib/`. Later phases remain a design proposal.
+> **Implementation note (2026-12-04):** Phases 0–1 and the operator console now run in one Next.js App Router application. The legacy `src/`, `server/`, `web/`, `dist/`, Hono, esbuild and standalone-static-server paths mentioned below are historical; current source lives in `app/`, `components/` and `lib/`.
+>
+> **Phase 4 (gates / HITL) and Phase 5 (artifacts / playbook) are implemented** — see §11 for the shipped design, the route table and the files involved. Phase 3 (SSE + LiveDriver) remains a design proposal; the scripted office engine is unchanged.
 
 ---
 
@@ -327,12 +329,12 @@ Estimates are for one developer working part-time.
 | **1. Provider registry + UI** | `ModelRegistry`, `config/agents.json`, secrets handling, `/api/config*`, AI Providers tab, agent badges, capability probe | 2–3 d | each of the 20 agents can be pointed at a different provider/model/endpoint and passes a connection test; no key appears in any response or in the bundle |
 | **2. Agent graph** | hierarchy from `org.js`, prompts, SDLC tools, workspace layout, structured outputs | 3–4 d | a CLI run (`npm run agent -- "<title>"`) completes Intake → Operate with real models and writes `runs/<id>/playbook/playbook.md`, `tests/*.feature`, `tests/*.spec.js` |
 | **3. Director + SSE + LiveDriver** | stream mapping, normalized events, client driver, mode switch, throttling, cancel | 3–4 d | the 3D office animates real delegations; scripted mode untouched |
-| **4. Gates (HITL)** | checkpointer, `interruptOn`, gate card, resume, auto-approve, resume after reload | 2 d | a run pauses at G1, waits for the user, and continues on approve; rejecting sends the agents back to rework |
-| **5. Artifacts and playbook** | render the playbook from real files, artifact register, server-side bundle, TDD guard | 2–3 d | the Playbook/Tests/Scenario tabs and the ZIP reflect what the agents actually wrote |
+| **4. Gates (HITL)** ✅ | checkpointer, `interrupt()`, gate card, resume, auto-approve, resume after reload | 2 d | a run pauses at G1, waits for the user, and continues on approve; rejecting sends the agents back to rework |
+| **5. Artifacts and playbook** ✅ | render the playbook from real files, artifact register, server-side bundle | 2–3 d | the Playbook/Tests/Scenario tabs and the ZIP reflect what the agents actually wrote |
 | **6. Real test execution** *(optional)* | sandbox backend, `run_tests`, test table from real results, security review | 3–5 d | the Tests tab shows real Playwright outcomes; RED before GREEN is observed, not asserted |
 | **7. Hardening** | auth, rate limits, budgets, fallbacks, LangSmith tracing toggle, Docker, deployment docs | 3–5 d | safe to expose to a small team |
 
-Phases 0–5 are roughly 3–4 weeks part-time.
+Phases 0–5 are roughly 3–4 weeks part-time. Phases 4 and 5 shipped together; see §11.
 
 ---
 
@@ -403,3 +405,28 @@ Phases 0–5 are roughly 3–4 weeks part-time.
 - Give `serve.mjs` a `/healthz` route and, in development, a proxy for `/api`.
 - The UI is English while the domain content is Indonesian — consider a language toggle.
 - Accessibility: keyboard focus order for the panels and `aria-live` for the log.
+
+
+---
+
+## 11. Implementation — Phase 4 (gates) and Phase 5 (artifacts)
+
+Both phases are implemented as an offline-testable runtime, API and console page.
+
+### 11.1 Gate model and checkpointing
+
+- **States** (`lib/server/agents/schemas.ts`): `GateStatusSchema = pending | awaiting_approval | approved | rejected`; `GateState` carries `id`, `name`, `phaseId`, `attempt`, `criteria`, `requires`, `openedAt`, `decidedAt`, `decision`, `reviewedAttempt` and an append-only `history`. `RunStatusSchema` gains `awaiting_approval` and `rejected`, and `RunMetadataSchema` gains `gates`, `phases`, `stepIndex`, `currentGateId`, `autoApprove`, `maxGateAttempts` and `checkpoints`.
+- **Plan** (`gates.ts`): built from the same ids as `workflow.ts` — phases `intake → requirements [G1] → design [G2] → iteration-n [G3.n] → release [G4]`.
+- **Graph** (`run-graph.ts`): a `StateGraph` whose phase nodes call `runPhase` (the DeepAgents hierarchy) and whose gate nodes call LangGraph `interrupt()` with a `GateInterruptPayload`. It is compiled with a checkpointer and invoked under `thread_id = runId`; an operator decision resumes with `Command({ resume: { decision, reviewer, note, at } })`.
+- **Rejections**: the gate routes back to its phase while `attempt <= maxGateAttempts`; the last review may not be rejected and ends the graph in a `fail` node, which the runner persists as `status: failed` with the rejection preserved.
+- **Restart safety**: `run.json` is the source of truth. If a decision arrives with no live checkpoint (CLI process, dev-server restart), the runner re-compiles the graph with `entry` = the next phase and `predecided` = the recorded decisions, so no earlier gate is reviewed twice.
+
+### 11.2 Artifacts and playbook
+
+- `artifacts.ts` collects every `artifacts/**/*.json`, validates it with the zod union and reports per-kind presence, invalid files and a `complete` flag.
+- Each phase prompt names the artifacts it must persist. A phase that returns without its required artifacts gets a schema-valid **baseline** labeled `provenance: "baseline"`, so partially executed runs still produce a playbook — with the provenance recorded in the JSON and the trace (`artifact_synthesized`).
+- `playbook.ts` renders `PLAYBOOK.md`, a Gherkin `.feature`, a Playwright `.spec.js` and `playwright.config.js`, then reuses `makeZip` from `lib/office/sim/playbook.js` (same store-only ZIP the scripted office exports) to produce the bundle. Files are also persisted to `runs/<runId>/playbook/`.
+
+### 11.3 Health check
+
+`GET /api/health` still reports `phase: 1` (it describes which phase surfaces a *provider* configuration; it is unrelated to the delivery roadmap).

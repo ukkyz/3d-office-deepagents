@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { cx } from "../lib/api";
 
 const LINKS = [
+  { href: "/runs", label: "Runs & Gates" },
   { href: "/traces", label: "AI Traces" },
   { href: "/office", label: "Office Editor" },
   { href: "/context", label: "Context" },
