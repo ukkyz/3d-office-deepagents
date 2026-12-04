@@ -1,7 +1,7 @@
 # DeepAgents.js integration improvement plan
 
-**Status:** Proposed; no implementation included. **Review date:** 2026-12-04.  
-**Goal:** Allow each of the office's 20 agents to use an independently configured AI model, including custom endpoints and different providers, while retaining the existing DeepAgents hierarchy and safety controls.
+**Status:** Phases 8 & 9 implemented; Phases 10–12 remain proposed future work. **Review date:** 2026-12-04.  
+**Goal:** Allow each of the office's 20 agents to use an independently configured AI model, including custom endpoints and different providers, while retaining the existing DeepAgents hierarchy and safety controls, and stream real DeepAgents execution into the 3D office while keeping scripted mode intact.
 
 ## 1. Repository assessment
 
@@ -109,35 +109,71 @@ Add per-agent/provider latency, token usage and estimated cost, with prices vers
 
 **Sizing:** Phase 8 is a large foundation, not a small patch; deliver adapter/security/UI slices incrementally. Phase 9 depends on the streaming contract. Phase 10 can proceed after the Phase 8 safety work. Phases 11–12 build on the provider contract and telemetry.
 
-## Appendix A — Configuration example supported today
+## Appendix A — Configuration example supported in Phase 8+
 
-Each override selects a model independently. This is a configuration shape, not a list of 20 required overrides: agents without an override inherit the tier or default. Replace endpoints and model IDs with real values and set the referenced environment variables **on the server**. Confirm endpoint policy before using a local address.
+Each override selects a model independently. This is a configuration shape, not a list of 20 required overrides: agents without an override inherit the tier or default. Replace endpoints and model IDs with real values and set the referenced environment variables **on the server**. Confirm endpoint policy (`DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS`, `DEEPAGENTS_ALLOW_PRIVATE_ENDPOINTS`, `DEEPAGENTS_ALLOWED_ENDPOINT_HOSTS`) before using local or private addresses.
 
 ```json
 {
   "default": {
-    "provider": "openai-compatible",
-    "model": "model-a",
-    "baseUrl": "https://gateway.example.com/v1",
-    "apiKeyEnv": "GATEWAY_API_KEY"
+    "provider": "openai",
+    "model": "gpt-4.1-mini",
+    "apiKeyEnv": "OPENAI_API_KEY",
+    "fallback": {
+      "provider": "anthropic",
+      "model": "claude-haiku-4-5",
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
+    }
+  },
+  "tiers": {
+    "2": {
+      "provider": "ollama",
+      "model": "qwen2.5-coder:32b",
+      "authMode": "none"
+    }
   },
   "agents": {
     "aria": {
       "provider": "anthropic",
-      "model": "claude-sonnet-4-6",
-      "apiKeyEnv": "ANTHROPIC_API_KEY"
+      "model": "claude-opus-4-6",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "maxTokens": 4096
     },
-    "joko": {
+    "arka": {
+      "provider": "azure-openai",
+      "model": "gpt-4.1",
+      "azureInstanceName": "corp-aoai-prod",
+      "azureDeployment": "gpt-41-arch",
+      "apiVersion": "2024-10-21",
+      "apiKeyEnv": "AZURE_OPENAI_API_KEY"
+    },
+    "sekar": {
+      "provider": "aws-bedrock",
+      "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+      "awsRegion": "us-east-1",
+      "authMode": "aws-chain"
+    },
+    "dewa": {
       "provider": "custom",
-      "model": "model-b",
+      "model": "internal-devops-coder",
       "baseUrl": "https://other-gateway.example.com/v1",
-      "apiKeyEnv": "OTHER_GATEWAY_API_KEY"
+      "apiKeyEnv": "OTHER_GATEWAY_API_KEY",
+      "headers": {
+        "X-Client-App": "3d-office-deepagents"
+      },
+      "headerSecrets": {
+        "X-Tenant-Token": "OTHER_GATEWAY_TENANT_TOKEN"
+      }
     }
   }
 }
 ```
 
-The native Anthropic adapter requires its LangChain package installed; `custom` requires an OpenAI-compatible endpoint. The panel/API can test a configured binding, but passing the existing probe is not proof that all agent workflows will succeed. Proposed Azure/Bedrock and other new provider IDs are **not supported until Phase 8 is implemented**.
+### Implemented Phase 8 & Phase 9 notes & recovery boundary
+
+- **Providers & presets (Phase 8):** Locked native packages (`@langchain/openai`, `@langchain/anthropic`, `@langchain/google-genai`, `@langchain/ollama`, `@langchain/aws`) back `openai`, `anthropic`, `google`, `ollama`, `azure-openai` and `aws-bedrock`. `openai-compatible` includes tested tool-calling presets (`openrouter`, `together`, `fireworks`, `groq`, `deepseek`, `cerebras`). `custom` targets OpenAI Chat Completions (`/v1/chat/completions`) endpoints with tool calling — arbitrary non-OpenAI schemas are not supported.
+- **DeepAgents 1.17.1 & permissions (Phase 8):** `graph.ts` compiles all 20 `org.js` agents with `name: agent.id`, enforces first-match-wins `FilesystemPermission[]` rules per role/tier alongside symlink/traversal-hardened `tools.ts`, disables `general-purpose` subagent delegation without duplicating `SummarizationMiddleware`, delegates model identity through `ResilientChatModel`, and binds `run_tests` exclusively to QA (`qori`, `tari`, `fajar`).
+- **Streaming, SSE & recovery boundary (Phase 9):** `phases.ts` and `runner.ts` stream `updates`, `messages`, and `custom` chunks (`subgraphs: true`) into versioned `RunStreamEvent` (`1.0`) envelopes (`agentId: null` on unknown namespaces), served via authenticated `GET /api/runs/[id]/events` (`Last-Event-ID` replay, bounded `DEEPAGENTS_SSE_RETENTION_EVENTS` ring buffer + `events.jsonl`, `stream.gap` signaling, slow-client coalescing) and rendered by opt-in `LiveDriver` while scripted `Engine` mode stays default. **Recovery boundary:** SSE replay provides UI stream continuity only; durable in-flight inner-agent checkpointing across process crashes remains **Phase 10** (not claimed here — restarts continue to replay from the last completed phase boundary in `run.json`).
 
 ## Appendix B — References
 

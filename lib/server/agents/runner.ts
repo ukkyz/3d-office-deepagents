@@ -27,6 +27,7 @@ import {
   RunCancelledError,
   defaultRunBudget,
 } from "./budget";
+import { getRetainedRunEvents, publishRunEvent } from "./event-store";
 import { createOfficeAgentGraph, inspectAgentGraph, type ModelResolver } from "./graph";
 import { buildGatePlan, gateSummary } from "./gates";
 import { executePhase, type PhaseGraph } from "./phases";
@@ -194,6 +195,18 @@ function graphFactory(args: {
           onArtifactWritten: (relPath) => {
             args.onArtifact?.(relPath);
             manager.appendTrace(runId, { event: "artifact_written", path: relPath }, secretsRef.value);
+            publishRunEvent(
+              runId,
+              {
+                type: "artifact.written",
+                phaseId: null,
+                agentId: null,
+                parentAgentId: null,
+                namespace: [],
+                payload: { path: relPath },
+              },
+              { runDir, secrets: secretsRef.value },
+            );
           },
           onFallbackSwitch: (event) => {
             manager.appendTrace(
@@ -206,6 +219,22 @@ function graphFactory(args: {
                 reason: event.reason,
               },
               secretsRef.value,
+            );
+            publishRunEvent(
+              runId,
+              {
+                type: "model.fallback",
+                phaseId: null,
+                agentId: event.agentId,
+                parentAgentId: null,
+                namespace: [],
+                payload: {
+                  from: event.from,
+                  to: event.to,
+                  reason: event.reason,
+                },
+              },
+              { runDir, secrets: secretsRef.value },
             );
             structuredLog(
               "warn",
@@ -224,6 +253,12 @@ function graphFactory(args: {
             };
             const result = await aria.invoke(input, config);
             return result as { structuredResponse?: never } & Record<string, unknown>;
+          },
+          stream: async (input, config) => {
+            const aria = graph.aria as unknown as {
+              stream: (input: unknown, config?: unknown) => Promise<AsyncIterable<unknown>>;
+            };
+            return aria.stream(input, config);
           },
           agentCount: graph.agentCount,
           secrets: graph.secrets,
@@ -281,6 +316,23 @@ function makePhaseRunner(args: {
             ),
           );
           manager.appendTrace(id, { event: "phase_started", phaseId: phase.id, step }, secretsRef.value);
+          publishRunEvent(
+            id,
+            {
+              type: "phase.started",
+              phaseId: phase.id,
+              agentId: plan.owner,
+              parentAgentId: plan.owner === "aria" ? null : "aria",
+              namespace: [],
+              payload: {
+                step,
+                label: plan.label,
+                owner: plan.owner,
+                gateId: plan.gateId ?? null,
+              },
+            },
+            { runDir: dir, secrets: secretsRef.value },
+          );
           structuredLog("info", "phase_started", { runId: id, phaseId: phase.id, step }, secretsRef.value);
         },
         onArtifact: (relPath) => {
@@ -295,6 +347,18 @@ function makePhaseRunner(args: {
         onSynthesis: (relPath, kind) => {
           manager.appendTrace(id, { event: "artifact_synthesized", path: relPath, kind }, secretsRef.value);
           manager.mutateRun(id, (r) => ({ ...r, artifacts: [...new Set([...r.artifacts, relPath])].sort() }));
+          publishRunEvent(
+            id,
+            {
+              type: "artifact.synthesized",
+              phaseId: phase.id,
+              agentId: plan.owner,
+              parentAgentId: null,
+              namespace: [],
+              payload: { path: relPath, kind },
+            },
+            { runDir: dir, secrets: secretsRef.value },
+          );
         },
         onTddCheck: (info) => {
           manager.appendTrace(
@@ -307,6 +371,25 @@ function makePhaseRunner(args: {
             },
             secretsRef.value,
           );
+          publishRunEvent(
+            id,
+            {
+              type: "tdd.checked",
+              phaseId: phase.id,
+              agentId: "qori",
+              parentAgentId: "aria",
+              namespace: [],
+              payload: {
+                iteration: info.iteration,
+                tddVerified: info.tddVerified,
+                ...(info.reason ? { reason: info.reason } : {}),
+              },
+            },
+            { runDir: dir, secrets: secretsRef.value },
+          );
+        },
+        onStreamEvent: (streamEv) => {
+          publishRunEvent(id, streamEv, { runDir: dir, secrets: secretsRef.value });
         },
         onTestUnavailable: (info) => {
           manager.appendTrace(
@@ -350,6 +433,22 @@ function makePhaseRunner(args: {
       },
       secretsRef.value,
     );
+    publishRunEvent(
+      id,
+      {
+        type: "phase.completed",
+        phaseId: phase.id,
+        agentId: plan.owner,
+        parentAgentId: plan.owner === "aria" ? null : "aria",
+        namespace: [],
+        payload: {
+          summary: execution.summary,
+          missing: execution.missingAfter,
+          degraded: execution.degraded ?? null,
+        },
+      },
+      { runDir: dir, secrets: secretsRef.value },
+    );
     structuredLog(
       "info",
       "phase_completed",
@@ -362,7 +461,7 @@ function makePhaseRunner(args: {
 }
 
 /** Event hooks shared by both graph-driving paths. */
-function gateHooks(runId: string, manager: RunManager, secretsRef: { value: string[] }) {
+function gateHooks(runId: string, dir: string, manager: RunManager, secretsRef: { value: string[] }) {
   return {
     onGateOpened: (payload: GateInterruptPayload) => {
       const id = runId;
@@ -385,9 +484,43 @@ function gateHooks(runId: string, manager: RunManager, secretsRef: { value: stri
         },
         secretsRef.value,
       );
+      publishRunEvent(
+        id,
+        {
+          type: "gate.opened",
+          phaseId: payload.phaseId,
+          agentId: "aria",
+          parentAgentId: null,
+          namespace: [],
+          payload: {
+            gateId: payload.gateId,
+            gateName: payload.gateName,
+            phaseId: payload.phaseId,
+            attempt: payload.attempt,
+            criteria: payload.criteria,
+            requires: payload.requires,
+            summary: payload.summary,
+            blockers: payload.blockers ?? [],
+            warnings: payload.warnings ?? [],
+          },
+        },
+        { runDir: dir, secrets: secretsRef.value },
+      );
       // LangGraph has not returned yet; flush the pause line now so a reader of
       // trace.jsonl sees gate_opened followed by run_paused, in that order.
       manager.appendTrace(id, { event: "run_paused", gateId: payload.gateId, attempt: payload.attempt }, secretsRef.value);
+      publishRunEvent(
+        id,
+        {
+          type: "run.paused",
+          phaseId: payload.phaseId,
+          agentId: "aria",
+          parentAgentId: null,
+          namespace: [],
+          payload: { gateId: payload.gateId, attempt: payload.attempt },
+        },
+        { runDir: dir, secrets: secretsRef.value },
+      );
     },
     onGateDecided: (gateId: string, decided: GateDecision) => {
       const id = runId;
@@ -422,6 +555,23 @@ function gateHooks(runId: string, manager: RunManager, secretsRef: { value: stri
           at: decided.at,
         },
         secretsRef.value,
+      );
+      publishRunEvent(
+        id,
+        {
+          type: "gate.decided",
+          phaseId: outcome.gates.find((g) => g.id === gateId)?.phaseId ?? null,
+          agentId: "aria",
+          parentAgentId: null,
+          namespace: [],
+          payload: {
+            gateId,
+            decision: decided.decision,
+            reviewer: decided.reviewer,
+            note: decided.note,
+          },
+        },
+        { runDir: dir, secrets: secretsRef.value },
       );
     },
     onPhase: (step: number, phase: PhaseState, status: "running" | "completed") => {
@@ -481,6 +631,23 @@ export async function executeAgentRun(req: RunRequest): Promise<RunResult> {
     autoApprove: created.autoApprove,
     budget,
   });
+  publishRunEvent(
+    created.runId,
+    {
+      type: "run.started",
+      phaseId: null,
+      agentId: "aria",
+      parentAgentId: null,
+      namespace: [],
+      payload: {
+        title: created.title,
+        requestType: created.requestType,
+        iterations: created.iterations,
+        autoApprove: created.autoApprove,
+      },
+    },
+    { runDir: dir, secrets: manager.secrets },
+  );
   structuredLog(
     "info",
     "run_started",
@@ -489,6 +656,81 @@ export async function executeAgentRun(req: RunRequest): Promise<RunResult> {
   );
 
   return runFrom({ req, manager, run: created, dir, entry: { type: "start" }, predecided: {} });
+}
+
+/**
+ * Starts a run asynchronously on the server: creates `run.json` + initial `run.started`
+ * event synchronously so callers can subscribe to `/api/runs/:id/events` immediately.
+ */
+export async function startAgentRunBackground(
+  req: RunRequest,
+): Promise<{ run: RunMetadata; dir: string }> {
+  const title = req.title?.trim();
+  if (!title) throw new Error("Request title must not be empty");
+
+  if (req.dryRun) {
+    const res = await executeAgentRun(req);
+    return { run: res.run, dir: res.dir };
+  }
+
+  const budget = defaultRunBudget(req.budget, req.env ?? process.env);
+  const manager = managerFor(req);
+  const { run: created, dir } = manager.createRun({
+    runId: req.runId,
+    title,
+    requestType: req.requestType ?? "new-app",
+    iterations: req.iterations ?? 1,
+    status: "running",
+    autoApprove: req.autoApprove ?? false,
+    maxGateAttempts: req.maxGateAttempts ?? 3,
+    budget,
+  });
+  hydrateManager(manager, created.runId);
+
+  manager.appendTrace(created.runId, {
+    event: "run_started",
+    title: created.title,
+    requestType: created.requestType,
+    iterations: created.iterations,
+    autoApprove: created.autoApprove,
+    budget,
+  });
+  publishRunEvent(
+    created.runId,
+    {
+      type: "run.started",
+      phaseId: null,
+      agentId: "aria",
+      parentAgentId: null,
+      namespace: [],
+      payload: {
+        title: created.title,
+        requestType: created.requestType,
+        iterations: created.iterations,
+        autoApprove: created.autoApprove,
+      },
+    },
+    { runDir: dir, secrets: manager.secrets },
+  );
+  structuredLog(
+    "info",
+    "run_started",
+    { runId: created.runId, title: created.title, requestType: created.requestType, iterations: created.iterations },
+    manager.secrets,
+  );
+
+  void runFrom({
+    req,
+    manager,
+    run: created,
+    dir,
+    entry: { type: "start" },
+    predecided: {},
+  }).catch(() => {
+    // failRun() already persists status="failed" and publishes run.failed.
+  });
+
+  return { run: created, dir };
 }
 
 /** Compiles the gated graph for `run` and drives it from `entry`. */
@@ -549,7 +791,7 @@ async function runFrom(args: {
     secretsRef,
     signal: controller.signal,
   });
-  const hooks = gateHooks(runId, manager, secretsRef);
+  const hooks = gateHooks(runId, dir, manager, secretsRef);
 
   const graph =
     args.existingGraph ??
@@ -648,6 +890,25 @@ function failRun(args: {
     gateFailure: args.gateFailure ?? false,
     budgetExhausted: args.budgetExhausted ?? false,
   });
+  if (!getRetainedRunEvents(runId, { runDir: dir }).terminal) {
+    publishRunEvent(
+      runId,
+      {
+        type: args.cancelled ? "run.cancelled" : "run.failed",
+        phaseId: null,
+        agentId: null,
+        parentAgentId: null,
+        namespace: [],
+        payload: {
+          error: safeMsg,
+          reason: safeMsg,
+          gateFailure: args.gateFailure ?? false,
+          budgetExhausted: args.budgetExhausted ?? false,
+        },
+      },
+      { runDir: dir, secrets: manager.secrets },
+    );
+  }
   structuredLog(
     args.cancelled ? "warn" : "error",
     args.cancelled ? "run_cancelled" : "run_failed",
@@ -697,6 +958,23 @@ function completeRun(args: {
     (structured as { summary?: string } | undefined)?.summary ??
     current.phases.at(-1)?.summary ??
     `Delivery completed. Gates approved: ${counts.approved}/${current.gates.length}.`;
+  publishRunEvent(
+    runId,
+    {
+      type: "run.completed",
+      phaseId: current.phases.at(-1)?.id ?? "release",
+      agentId: "aria",
+      parentAgentId: null,
+      namespace: [],
+      payload: {
+        summary,
+        artifactCount: manifest.files.length,
+        complete: manifest.complete,
+        artifacts: manifest.files.map((f) => f.path),
+      },
+    },
+    { runDir: dir, secrets: manager.secrets },
+  );
   const run = manager.mutateRun(runId, (r) =>
     checkpoint(
       {
@@ -744,6 +1022,37 @@ export type ResumeRequest = {
   circuitBreakers?: CircuitBreakerRegistry;
   maxRetries?: number;
 };
+
+export async function resumeRunBackground(request: ResumeRequest): Promise<{ run: RunMetadata }> {
+  const manager = hydrateManager(managerFor({ title: "", runsRoot: request.runsRoot, env: request.env }), request.runId);
+  const run = manager.loadRun(request.runId);
+  if (run.status === "completed" || run.status === "failed" || run.status === "dry-run") {
+    throw new Error(`Run ${run.runId} is "${run.status}" and accepts no more gate decisions`);
+  }
+  const pendingGate = gateAwaiting(run, request.gateId ?? run.currentGateId);
+
+  if (request.decision === "approve" && (pendingGate.id.startsWith("G3.") || pendingGate.id === "G4")) {
+    const manifest = collectArtifacts(manager.runDir(run.runId), run.runId);
+    const blockers = securityGateBlockers(manifest);
+    if (blockers.length > 0) {
+      manager.appendTrace(run.runId, {
+        event: "gate_approval_blocked",
+        gateId: pendingGate.id,
+        blockers,
+      });
+      throw Object.assign(
+        new Error(`Gate ${pendingGate.id} approval blocked: ${blockers.join(" ")}`),
+        { code: "SECURITY_BLOCKED", blockers },
+      );
+    }
+  }
+
+  void resumeRun(request).catch(() => {
+    // failRun() persists terminal error and emits run.failed.
+  });
+
+  return { run };
+}
 
 export async function resumeRun(request: ResumeRequest): Promise<ResumeResult> {
   const manager = hydrateManager(managerFor({ title: "", runsRoot: request.runsRoot, env: request.env }), request.runId);
@@ -902,6 +1211,26 @@ export function cancelRun(input: {
     );
   });
 
+  const dir = manager.runDir(input.runId);
+  if (!getRetainedRunEvents(input.runId, { runDir: dir }).terminal) {
+    publishRunEvent(
+      input.runId,
+      {
+        type: "run.cancelled",
+        phaseId: updated.phases[updated.stepIndex]?.id ?? null,
+        agentId: null,
+        parentAgentId: null,
+        namespace: [],
+        payload: {
+          actor,
+          reason,
+          error: reason,
+        },
+      },
+      { runDir: dir, secrets: manager.secrets },
+    );
+  }
+
   sessions.delete(input.runId);
   activeControllers.delete(input.runId);
   return { run: updated, alreadyTerminal: false };
@@ -945,6 +1274,40 @@ async function resumeWithoutSession(args: {
     at: decided.at,
     mode: "rebuilt",
   });
+  publishRunEvent(
+    runId,
+    {
+      type: "gate.decided",
+      phaseId: pendingGate.phaseId,
+      agentId: "aria",
+      parentAgentId: null,
+      namespace: [],
+      payload: {
+        gateId: pendingGate.id,
+        decision: decided.decision,
+        reviewer: decided.reviewer,
+        note: decided.note,
+      },
+    },
+    { runDir: dir, secrets: manager.secrets },
+  );
+  publishRunEvent(
+    runId,
+    {
+      type: "run.resumed",
+      phaseId: pendingGate.phaseId,
+      agentId: "aria",
+      parentAgentId: null,
+      namespace: [],
+      payload: {
+        gateId: pendingGate.id,
+        decision: decided.decision,
+        reviewer: decided.reviewer,
+        mode: "rebuilt",
+      },
+    },
+    { runDir: dir, secrets: manager.secrets },
+  );
 
   let run = manager.mutateRun(runId, (current) => {
     // Record the decision, then re-open the gate for the graph to consume.

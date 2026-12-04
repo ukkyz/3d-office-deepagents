@@ -1,75 +1,131 @@
-// Builds (and caches) one chat model per distinct binding. Nothing in this file
-// returns a key to a caller outside the server.
-import { ChatOpenAI } from "@langchain/openai";
+// Builds (and caches) one chat model per distinct binding + credential set.
+// Credentials stay server-side; cache keys use a per-process HMAC-SHA256 digest
+// over full credential material so keys with matching length/suffix never collide.
+import { createHmac, randomBytes } from "node:crypto";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
-import type { Binding } from "../config/store";
-import { providerOrThrow } from "./providers";
+import {
+  type AdapterBindingInput,
+  type AdapterBuildContext,
+  type EnvMap,
+  getProviderAdapter,
+} from "./adapters";
+import { parseEndpointPolicy } from "./url-policy";
 
-export type ModelSecrets = { apiKey?: string };
+export type ModelBuildOptions = AdapterBuildContext & {
+  /** Optional explicit API key override (legacy/direct callers). */
+  apiKey?: string;
+};
 
-const ATTEMPTS = 2;
-const TIMEOUT_MS = 120_000;
+const CACHE_HMAC_SECRET = randomBytes(32);
 const cache = new Map<string, BaseChatModel>();
 
-function cacheKey(binding: Binding, apiKey: string | undefined): string {
-  const fingerprint = apiKey ? `key:${apiKey.length}:${apiKey.slice(-4)}` : "key:none";
-  return JSON.stringify([binding.provider, binding.model, binding.baseUrl ?? "", binding.temperature ?? null,
-    binding.maxTokens ?? null, binding.headers ?? null, binding.responsesApi ?? null, fingerprint]);
+function effectiveEnvWithOverride(
+  binding: AdapterBindingInput,
+  options: ModelBuildOptions,
+): EnvMap {
+  const baseEnv: EnvMap = options.env ?? process.env;
+  if (options.apiKey === undefined) return baseEnv;
+  const adapter = getProviderAdapter(binding.provider);
+  const keyEnv = binding.apiKeyEnv ?? adapter.info.defaultKeyEnv ?? "__DIRECT_API_KEY__";
+  return {
+    ...baseEnv,
+    [keyEnv]: options.apiKey,
+  };
+}
+
+function stableRecordEntries(rec: Record<string, string> | undefined): [string, string][] {
+  if (!rec) return [];
+  return Object.entries(rec).sort(([a], [b]) => a.localeCompare(b));
 }
 
 /**
- * OpenAI-compatible gateways and custom endpoints speak Chat Completions only, so
- * `useResponsesApi` stays off there; everything else goes through `initChatModel`.
+ * Computes a collision-resistant, non-reversible cache key incorporating every
+ * binding parameter, endpoint policy setting, and full secret credential value.
  */
-export async function buildModel(binding: Binding, secrets: ModelSecrets = {}): Promise<BaseChatModel> {
-  const key = cacheKey(binding, secrets.apiKey);
-  const hit = cache.get(key);
-  if (hit) return hit;
+export function computeBindingCacheKey(
+  binding: AdapterBindingInput,
+  options: ModelBuildOptions = {},
+): string {
+  const adapter = getProviderAdapter(binding.provider);
+  const defaulted = adapter.applyServerDefaults(binding);
+  const env = effectiveEnvWithOverride(defaulted, options);
+  const policy = options.policy ?? parseEndpointPolicy(env);
+  const creds = adapter.resolveCredentials(defaulted, env, policy);
+  const endpoint = adapter.mapEndpoint(defaulted, env);
 
-  const info = providerOrThrow(binding.provider);
-  const model =
-    info.adapter === "openai-compatible"
-      ? new ChatOpenAI({
-          model: binding.model,
-          apiKey: secrets.apiKey ?? "not-needed",
-          temperature: binding.temperature ?? 0,
-          maxTokens: binding.maxTokens,
-          timeout: TIMEOUT_MS,
-          maxRetries: ATTEMPTS,
-          useResponsesApi: binding.responsesApi ?? false,
-          configuration: {
-            ...(binding.baseUrl ? { baseURL: binding.baseUrl } : {}),
-            ...(binding.headers ? { defaultHeaders: binding.headers } : {}),
-          },
-        })
-      : await initChatModelFor(binding, info.package, info.prefix, secrets.apiKey);
+  const hmac = createHmac("sha256", CACHE_HMAC_SECRET);
+  hmac.update(
+    JSON.stringify({
+      provider: defaulted.provider,
+      model: defaulted.model,
+      preset: defaulted.preset ?? null,
+      effectiveUrl: endpoint.effectiveUrl ?? null,
+      authMode: creds.authMode,
+      apiKeyEnv: creds.apiKeyEnv,
+      apiKey: creds.apiKey ?? null,
+      credentialSource: creds.credentialSource,
+      secretMaterial: creds.secretMaterial,
+      headers: stableRecordEntries(defaulted.headers),
+      headerSecrets: stableRecordEntries(creds.resolvedHeaderSecrets),
+      responsesApi: defaulted.responsesApi ?? null,
+      temperature: defaulted.temperature ?? null,
+      maxTokens: defaulted.maxTokens ?? null,
+      azureDeployment: defaulted.azureDeployment ?? null,
+      azureInstanceName: defaulted.azureInstanceName ?? null,
+      apiVersion: defaulted.apiVersion ?? null,
+      awsRegion: creds.awsRegion ?? defaulted.awsRegion ?? null,
+      awsProfile: defaulted.awsProfile ?? null,
+      awsApplicationInferenceProfile: defaulted.awsApplicationInferenceProfile ?? null,
+      policy: {
+        allowLocal: policy.allowLocal,
+        allowPrivate: policy.allowPrivate,
+        allowedHosts: [...policy.allowedHosts].sort(),
+        timeoutMs: options.timeoutMs ?? policy.timeoutMs,
+        maxResponseBytes: policy.maxResponseBytes,
+      },
+    }),
+  );
+  return `m:${defaulted.provider}:${hmac.digest("hex")}`;
+}
 
-  cache.set(key, model);
+export async function buildModel(
+  binding: AdapterBindingInput,
+  options: ModelBuildOptions = {},
+): Promise<BaseChatModel> {
+  const adapter = getProviderAdapter(binding.provider);
+  const env = effectiveEnvWithOverride(binding, options);
+  const useSharedCache = !options.baseFetch && !options.dnsLookup;
+  const key = useSharedCache ? computeBindingCacheKey(binding, { ...options, env }) : "";
+
+  if (useSharedCache) {
+    const hit = cache.get(key);
+    if (hit) return hit;
+  }
+
+  const bindingWithKeyEnv =
+    options.apiKey !== undefined && !binding.apiKeyEnv && !adapter.info.defaultKeyEnv
+      ? { ...binding, authMode: "env" as const, apiKeyEnv: "__DIRECT_API_KEY__" }
+      : binding;
+
+  const model = await adapter.buildModel(bindingWithKeyEnv, {
+    env,
+    policy: options.policy,
+    dnsLookup: options.dnsLookup,
+    baseFetch: options.baseFetch,
+    timeoutMs: options.timeoutMs,
+  });
+
+  if (useSharedCache) {
+    cache.set(key, model);
+  }
   return model;
 }
 
-async function initChatModelFor(
-  binding: Binding,
-  pkg: string | undefined,
-  prefix: string | undefined,
-  apiKey: string | undefined,
-): Promise<BaseChatModel> {
-  if (!pkg || !prefix) throw new Error(`provider "${binding.provider}" has no LangChain initChatModel mapping`);
-  try {
-    await import(pkg);
-  } catch {
-    throw new Error(`provider "${binding.provider}" needs the optional package ${pkg} — install it with: npm install ${pkg}`);
-  }
-  const { initChatModel } = await import("langchain");
-  const fields: Record<string, unknown> = { temperature: binding.temperature ?? 0 };
-  if (apiKey) fields.apiKey = apiKey;
-  if (binding.maxTokens) fields.maxTokens = binding.maxTokens;
-  if (binding.baseUrl) fields.baseUrl = binding.baseUrl;
-  if (binding.headers) fields.configuration = { defaultHeaders: binding.headers };
-  return (await initChatModel(`${prefix}:${binding.model}`, fields as never)) as BaseChatModel;
-}
-
-/** Test hook: drop cached clients after a config change. */
+/** Drop cached clients (called automatically on saveConfig and in tests). */
 export function clearModelCache(): void {
   cache.clear();
+}
+
+export function modelCacheSize(): number {
+  return cache.size;
 }

@@ -3,8 +3,9 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentConfig, Binding } from "../config/store";
+import type { AgentConfig, Binding, FallbackBinding } from "../config/store";
 import { CONFIG_FILE, EXAMPLE_FILE, configDir, parseConfig } from "../config/store";
+import { migrateLegacyBindingHeaders } from "../redact";
 import type { Db } from "./client";
 import {
   aiTraces,
@@ -53,12 +54,21 @@ function rowFor(scope: BindingScope, ref: string, binding: Binding, now: Date): 
     ref,
     provider: binding.provider,
     model: binding.model,
+    preset: binding.preset ?? null,
     baseUrl: binding.baseUrl ?? null,
+    authMode: binding.authMode ?? null,
     apiKeyEnv: binding.apiKeyEnv ?? null,
     headers: binding.headers ?? null,
+    headerSecrets: binding.headerSecrets ?? null,
     responsesApi: binding.responsesApi ?? null,
     temperature: binding.temperature ?? null,
     maxTokens: binding.maxTokens ?? null,
+    azureDeployment: binding.azureDeployment ?? null,
+    azureInstanceName: binding.azureInstanceName ?? null,
+    apiVersion: binding.apiVersion ?? null,
+    awsRegion: binding.awsRegion ?? null,
+    awsProfile: binding.awsProfile ?? null,
+    awsApplicationInferenceProfile: binding.awsApplicationInferenceProfile ?? null,
     fallback: binding.fallback ?? null,
     updatedAt: now,
   };
@@ -68,7 +78,7 @@ function rowsFor(config: AgentConfig, now: Date): BindingRow[] {
   const rows: BindingRow[] = [];
   if (config.default) rows.push(rowFor("default", "", config.default, now));
   for (const [ref, binding] of Object.entries(config.tiers ?? {})) {
-    rows.push(rowFor("tier", ref, binding, now));
+    if (binding) rows.push(rowFor("tier", ref, binding, now));
   }
   for (const [ref, binding] of Object.entries(config.agents ?? {})) {
     rows.push(rowFor("agent", ref, binding, now));
@@ -80,33 +90,170 @@ function sameBinding(a: BindingRow, b: BindingRow): boolean {
   return (
     a.provider === b.provider &&
     a.model === b.model &&
+    (a.preset ?? null) === (b.preset ?? null) &&
     (a.baseUrl ?? null) === (b.baseUrl ?? null) &&
+    (a.authMode ?? null) === (b.authMode ?? null) &&
     (a.apiKeyEnv ?? null) === (b.apiKeyEnv ?? null) &&
     JSON.stringify(a.headers ?? null) === JSON.stringify(b.headers ?? null) &&
+    JSON.stringify(a.headerSecrets ?? null) === JSON.stringify(b.headerSecrets ?? null) &&
     (a.responsesApi ?? null) === (b.responsesApi ?? null) &&
     (a.temperature ?? null) === (b.temperature ?? null) &&
     (a.maxTokens ?? null) === (b.maxTokens ?? null) &&
+    (a.azureDeployment ?? null) === (b.azureDeployment ?? null) &&
+    (a.azureInstanceName ?? null) === (b.azureInstanceName ?? null) &&
+    (a.apiVersion ?? null) === (b.apiVersion ?? null) &&
+    (a.awsRegion ?? null) === (b.awsRegion ?? null) &&
+    (a.awsProfile ?? null) === (b.awsProfile ?? null) &&
+    (a.awsApplicationInferenceProfile ?? null) === (b.awsApplicationInferenceProfile ?? null) &&
     JSON.stringify(a.fallback ?? null) === JSON.stringify(b.fallback ?? null)
   );
 }
 
-export async function readBindings(db: Db): Promise<AgentConfig> {
+function sanitizeFallbackOnRead(
+  fb: Binding["fallback"] | null | undefined,
+  label: string,
+  env: Record<string, string | undefined>,
+  warnings: string[],
+): FallbackBinding | undefined {
+  if (!fb) return undefined;
+  const migrated = migrateLegacyBindingHeaders(fb.headers, fb.headerSecrets, `${label}.fallback`, env);
+  warnings.push(...migrated.warnings);
+  const out: Record<string, unknown> = { ...fb };
+  if (migrated.headers) out.headers = migrated.headers;
+  else delete out.headers;
+  if (migrated.headerSecrets) out.headerSecrets = migrated.headerSecrets;
+  else delete out.headerSecrets;
+  return out as FallbackBinding;
+}
+
+export async function readBindingsWithWarnings(
+  db: Db,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ config: AgentConfig; warnings: string[] }> {
   const rows = await db.select().from(bindings);
   const config: AgentConfig = {};
+  const warnings: string[] = [];
+
   for (const row of rows) {
+    const label = scopeKey(row.scope, row.ref);
     const binding: Binding = { provider: row.provider as Binding["provider"], model: row.model };
+    if (row.preset !== null) binding.preset = row.preset as Binding["preset"];
     if (row.baseUrl !== null) binding.baseUrl = row.baseUrl;
+    if (row.authMode !== null) binding.authMode = row.authMode as Binding["authMode"];
     if (row.apiKeyEnv !== null) binding.apiKeyEnv = row.apiKeyEnv;
-    if (row.headers !== null) binding.headers = row.headers;
+
+    const migrated = migrateLegacyBindingHeaders(row.headers, row.headerSecrets, label, env);
+    warnings.push(...migrated.warnings);
+    if (migrated.headers) binding.headers = migrated.headers;
+    if (migrated.headerSecrets) binding.headerSecrets = migrated.headerSecrets;
+
     if (row.responsesApi !== null) binding.responsesApi = row.responsesApi;
     if (row.temperature !== null) binding.temperature = row.temperature;
     if (row.maxTokens !== null) binding.maxTokens = row.maxTokens;
-    if (row.fallback !== null) binding.fallback = row.fallback as Binding["fallback"];
+    if (row.azureDeployment !== null) binding.azureDeployment = row.azureDeployment;
+    if (row.azureInstanceName !== null) binding.azureInstanceName = row.azureInstanceName;
+    if (row.apiVersion !== null) binding.apiVersion = row.apiVersion;
+    if (row.awsRegion !== null) binding.awsRegion = row.awsRegion;
+    if (row.awsProfile !== null) binding.awsProfile = row.awsProfile;
+    if (row.awsApplicationInferenceProfile !== null) {
+      binding.awsApplicationInferenceProfile = row.awsApplicationInferenceProfile;
+    }
+    if (row.fallback !== null) {
+      binding.fallback = sanitizeFallbackOnRead(
+        row.fallback as Binding["fallback"],
+        label,
+        env,
+        warnings,
+      );
+    }
+
     if (row.scope === "default") config.default = binding;
     else if (row.scope === "tier") (config.tiers ??= {})[row.ref as "0" | "1" | "2"] = binding;
     else (config.agents ??= {})[row.ref] = binding;
   }
+
+  return { config, warnings };
+}
+
+export async function readBindings(
+  db: Db,
+  env: Record<string, string | undefined> = process.env,
+): Promise<AgentConfig> {
+  const { config } = await readBindingsWithWarnings(db, env);
   return config;
+}
+
+/**
+ * In-place database migration helper for legacy pre-Phase-8 rows that stored
+ * inline `${ENV_VAR}` placeholders or literal secret headers in `bindings.headers`.
+ * Rewrites affected rows inside a transaction and records an audit summary without secrets.
+ */
+export async function migrateStoredSecretHeaders(
+  db: Db,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ migratedScopes: string[]; warnings: string[] }> {
+  const rows = await db.select().from(bindings);
+  const migratedScopes: string[] = [];
+  const warnings: string[] = [];
+  const now = new Date();
+
+  await db.transaction(async (tx) => {
+    for (const row of rows) {
+      const label = scopeKey(row.scope, row.ref);
+      const top = migrateLegacyBindingHeaders(row.headers, row.headerSecrets, label, env);
+      let nextFallback = row.fallback;
+      let fbChanged = false;
+      if (row.fallback?.headers) {
+        const fbMig = migrateLegacyBindingHeaders(
+          row.fallback.headers,
+          row.fallback.headerSecrets,
+          `${label}.fallback`,
+          env,
+        );
+        if (fbMig.changed) {
+          fbChanged = true;
+          warnings.push(...fbMig.warnings);
+          nextFallback = {
+            ...row.fallback,
+            headers: fbMig.headers,
+            headerSecrets: fbMig.headerSecrets,
+          };
+          if (!nextFallback.headers) delete nextFallback.headers;
+          if (!nextFallback.headerSecrets) delete nextFallback.headerSecrets;
+        }
+      }
+
+      if (top.changed || fbChanged) {
+        warnings.push(...top.warnings);
+        migratedScopes.push(label);
+        await tx
+          .update(bindings)
+          .set({
+            headers: top.headers ?? null,
+            headerSecrets: top.headerSecrets ?? null,
+            fallback: nextFallback ?? null,
+            updatedAt: now,
+          })
+          .where(and(eq(bindings.scope, row.scope), eq(bindings.ref, row.ref)));
+      }
+    }
+
+    if (migratedScopes.length > 0) {
+      await tx.insert(configAudit).values({
+        at: now,
+        action: "import",
+        actor: "migration",
+        summary: {
+          added: [],
+          changed: migratedScopes,
+          removed: [],
+          warnings,
+        },
+      });
+    }
+  });
+
+  return { migratedScopes, warnings };
 }
 
 /** Replaces the whole binding set and records one audit row in the same transaction. */
@@ -144,12 +291,21 @@ export async function replaceBindings(db: Db, config: AgentConfig, options: Repl
           set: {
             provider: row.provider,
             model: row.model,
+            preset: row.preset,
             baseUrl: row.baseUrl,
+            authMode: row.authMode,
             apiKeyEnv: row.apiKeyEnv,
             headers: row.headers,
+            headerSecrets: row.headerSecrets,
             responsesApi: row.responsesApi,
             temperature: row.temperature,
             maxTokens: row.maxTokens,
+            azureDeployment: row.azureDeployment,
+            azureInstanceName: row.azureInstanceName,
+            apiVersion: row.apiVersion,
+            awsRegion: row.awsRegion,
+            awsProfile: row.awsProfile,
+            awsApplicationInferenceProfile: row.awsApplicationInferenceProfile,
             fallback: row.fallback,
             updatedAt: now,
           },
@@ -214,12 +370,62 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function migrateRawJsonConfig(
+  raw: unknown,
+  env: Record<string, string | undefined>,
+  warnings: string[],
+): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const obj = { ...(raw as Record<string, unknown>) };
+
+  const migEntry = (entry: unknown, label: string): unknown => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const item = { ...(entry as Record<string, unknown>) };
+    if (item.headers && typeof item.headers === "object" && !Array.isArray(item.headers)) {
+      const mig = migrateLegacyBindingHeaders(
+        item.headers as Record<string, string>,
+        (item.headerSecrets as Record<string, string> | undefined) ?? undefined,
+        label,
+        env,
+      );
+      if (mig.changed) {
+        warnings.push(...mig.warnings);
+        if (mig.headers) item.headers = mig.headers;
+        else delete item.headers;
+        if (mig.headerSecrets) item.headerSecrets = mig.headerSecrets;
+      }
+    }
+    if (item.fallback) item.fallback = migEntry(item.fallback, `${label}.fallback`);
+    return item;
+  };
+
+  if (obj.default) obj.default = migEntry(obj.default, "default");
+  if (obj.tiers && typeof obj.tiers === "object" && !Array.isArray(obj.tiers)) {
+    const nextTiers: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj.tiers as Record<string, unknown>)) {
+      nextTiers[k] = migEntry(v, `tiers.${k}`);
+    }
+    obj.tiers = nextTiers;
+  }
+  if (obj.agents && typeof obj.agents === "object" && !Array.isArray(obj.agents)) {
+    const nextAgents: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj.agents as Record<string, unknown>)) {
+      nextAgents[k] = migEntry(v, `agents.${k}`);
+    }
+    obj.agents = nextAgents;
+  }
+  return obj;
+}
+
 /**
  * First boot with an empty database imports operator state from config/agents.json,
  * falling back to the committed example. A seed/import audit row makes this one-shot,
  * even when the imported config has no bindings.
  */
-export async function seedIfEmpty(db: Db, options: { dir?: string; actor?: string } = {}): Promise<void> {
+export async function seedIfEmpty(
+  db: Db,
+  options: { dir?: string; actor?: string; env?: Record<string, string | undefined> } = {},
+): Promise<void> {
   const count = await db.select({ n: sql<number>`count(*)` }).from(bindings);
   if (Number(count[0]?.n ?? 0) > 0) return;
   const prior = await db
@@ -229,6 +435,7 @@ export async function seedIfEmpty(db: Db, options: { dir?: string; actor?: strin
     .limit(1);
   if (prior.length > 0) return;
 
+  const env = options.env ?? process.env;
   const dir = options.dir ?? configDir();
   const wanted = join(/* turbopackIgnore: true */ dir, CONFIG_FILE);
   const example = join(/* turbopackIgnore: true */ dir, EXAMPLE_FILE);
@@ -240,7 +447,8 @@ export async function seedIfEmpty(db: Db, options: { dir?: string; actor?: strin
 
   if (existsSync(/* turbopackIgnore: true */ wanted)) {
     try {
-      config = parseConfig(JSON.parse(readFileSync(/* turbopackIgnore: true */ wanted, "utf8")));
+      const raw = JSON.parse(readFileSync(/* turbopackIgnore: true */ wanted, "utf8"));
+      config = parseConfig(migrateRawJsonConfig(raw, env, warnings));
       source = "file";
       action = "import";
       path = wanted;
@@ -250,7 +458,8 @@ export async function seedIfEmpty(db: Db, options: { dir?: string; actor?: strin
   }
   if (source === "empty" && existsSync(/* turbopackIgnore: true */ example)) {
     try {
-      config = parseConfig(JSON.parse(readFileSync(/* turbopackIgnore: true */ example, "utf8")));
+      const raw = JSON.parse(readFileSync(/* turbopackIgnore: true */ example, "utf8"));
+      config = parseConfig(migrateRawJsonConfig(raw, env, warnings));
       source = "example";
       action = "seed";
       path = example;

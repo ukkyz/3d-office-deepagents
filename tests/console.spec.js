@@ -142,6 +142,8 @@ test.describe('AI API tracing', () => {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address();
 
+    const prevAllow = process.env.DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS;
+    process.env.DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS = 'true';
     try {
       const probe = await send('/api/config/test', 'POST', {
         agentId: 'joko',
@@ -154,6 +156,8 @@ test.describe('AI API tracing', () => {
       });
       expect(probe.status).toBe(200);
     } finally {
+      if (prevAllow === undefined) delete process.env.DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS;
+      else process.env.DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS = prevAllow;
       await new Promise((resolve) => server.close(resolve));
     }
 

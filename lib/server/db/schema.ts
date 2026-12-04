@@ -36,15 +36,26 @@ export type OfficeConfig = {
   agents: Record<string, OfficeAgentConfig>;
 };
 
+export type AuthModeValue = "env" | "none" | "aws-chain";
+
 export type FallbackBindingConfig = {
   provider: string;
   model: string;
+  preset?: string;
   baseUrl?: string;
+  authMode?: AuthModeValue;
   apiKeyEnv?: string;
   headers?: Record<string, string>;
+  headerSecrets?: Record<string, string>;
   responsesApi?: boolean;
   temperature?: number;
   maxTokens?: number;
+  azureDeployment?: string;
+  azureInstanceName?: string;
+  apiVersion?: string;
+  awsRegion?: string;
+  awsProfile?: string;
+  awsApplicationInferenceProfile?: string;
 };
 
 export const bindings = sqliteTable(
@@ -54,12 +65,21 @@ export const bindings = sqliteTable(
     ref: text("ref").notNull().default(""),
     provider: text("provider").notNull(),
     model: text("model").notNull(),
+    preset: text("preset"),
     baseUrl: text("base_url"),
+    authMode: text("auth_mode"),
     apiKeyEnv: text("api_key_env"),
     headers: text("headers", { mode: "json" }).$type<Record<string, string>>(),
+    headerSecrets: text("header_secrets", { mode: "json" }).$type<Record<string, string>>(),
     responsesApi: integer("responses_api", { mode: "boolean" }),
     temperature: real("temperature"),
     maxTokens: integer("max_tokens"),
+    azureDeployment: text("azure_deployment"),
+    azureInstanceName: text("azure_instance_name"),
+    apiVersion: text("api_version"),
+    awsRegion: text("aws_region"),
+    awsProfile: text("aws_profile"),
+    awsApplicationInferenceProfile: text("aws_inference_profile"),
     fallback: text("fallback", { mode: "json" }).$type<FallbackBindingConfig>(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   },
