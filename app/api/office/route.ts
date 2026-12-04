@@ -2,6 +2,7 @@ import { handle, json } from "../../../lib/server/http";
 import { ensureOffice } from "../../../lib/server/app";
 import { openDb } from "../../../lib/server/db/client";
 import { readOfficeConfig, writeOfficeConfig } from "../../../lib/server/db/repository";
+import { guardOperator } from "../../../lib/server/guard";
 import { mergeOfficeConfig, OfficeConfigError, parseOfficeConfig } from "../../../lib/server/office/config";
 import { applyOffice } from "../../../lib/server/org";
 
@@ -18,6 +19,9 @@ export async function GET() {
 
 export async function PUT(request: Request) {
   return handle(async () => {
+    const auth = guardOperator(request, { rateLimitKey: "office-put" });
+    if (!auth.ok) return auth.response;
+
     const body = await request.json().catch(() => undefined);
     if (body === undefined) return json({ ok: false, error: "expected a JSON body" }, 400);
     try {

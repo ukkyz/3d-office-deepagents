@@ -36,6 +36,17 @@ export type OfficeConfig = {
   agents: Record<string, OfficeAgentConfig>;
 };
 
+export type FallbackBindingConfig = {
+  provider: string;
+  model: string;
+  baseUrl?: string;
+  apiKeyEnv?: string;
+  headers?: Record<string, string>;
+  responsesApi?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+};
+
 export const bindings = sqliteTable(
   "bindings",
   {
@@ -49,6 +60,7 @@ export const bindings = sqliteTable(
     responsesApi: integer("responses_api", { mode: "boolean" }),
     temperature: real("temperature"),
     maxTokens: integer("max_tokens"),
+    fallback: text("fallback", { mode: "json" }).$type<FallbackBindingConfig>(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   },
   (t) => [

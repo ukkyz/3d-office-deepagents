@@ -2,6 +2,7 @@ import { handle, json } from "../../../lib/server/http";
 import { configView, ensureOffice } from "../../../lib/server/app";
 import { saveConfig } from "../../../lib/server/config/store";
 import { displayDatabaseUrl } from "../../../lib/server/db/client";
+import { guardOperator } from "../../../lib/server/guard";
 import { PROVIDERS } from "../../../lib/server/llm/providers";
 import { allAgentStatuses, anyConfigured } from "../../../lib/server/llm/registry";
 
@@ -24,13 +25,16 @@ export async function GET(request: Request) {
       agents,
       configured,
       probes,
-      liveRuns: false, // the agent graph arrives in Phase 2
+      liveRuns: true,
     });
   });
 }
 
 export async function PUT(request: Request) {
   return handle(async () => {
+    const auth = guardOperator(request, { rateLimitKey: "config-put" });
+    if (!auth.ok) return auth.response;
+
     const body = await request.json().catch(() => undefined);
     if (body === undefined) return json({ ok: false, error: "expected a JSON body" }, 400);
     await ensureOffice();

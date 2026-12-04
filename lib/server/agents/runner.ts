@@ -10,10 +10,23 @@
 //     process that holds no in-memory checkpoint;
 //   - finish by validating artifacts and by rendering the playbook/bundle.
 import type { BaseCheckpointSaver } from "@langchain/langgraph";
+import { authSecrets } from "../auth";
 import { redactSecrets } from "../redact";
 import type { AgentConfig } from "../config/store";
 import type { Env } from "../llm/registry";
+import type { CircuitBreakerRegistry } from "../llm/resilience";
+import {
+  createLangSmithCallbacks,
+  observabilitySecrets,
+  structuredLog,
+} from "../observability";
 import { collectArtifacts, describeManifest } from "./artifacts";
+import {
+  BudgetExhaustedError,
+  RunBudgetAccountant,
+  RunCancelledError,
+  defaultRunBudget,
+} from "./budget";
 import { createOfficeAgentGraph, inspectAgentGraph, type ModelResolver } from "./graph";
 import { buildGatePlan, gateSummary } from "./gates";
 import { executePhase, type PhaseGraph } from "./phases";
@@ -28,7 +41,15 @@ import {
   type GraphEntry,
 } from "./run-graph";
 import { RunManager, applyGateDecision, gateAwaiting, runsRoot } from "./runs";
-import type { GateDecision, GateState, PhaseState, RunMetadata } from "./schemas";
+import type {
+  GateDecision,
+  GateState,
+  PhaseState,
+  RunBudget,
+  RunMetadata,
+} from "./schemas";
+import { securityGateBlockers, testEvidenceWarnings } from "./security";
+import { cancelActiveTestRun, type TestRunner } from "./test-runner";
 
 export type RunRequest = {
   title: string;
@@ -46,6 +67,15 @@ export type RunRequest = {
   maxGateAttempts?: number;
   /** Injected checkpointer (tests); one in-memory saver per run otherwise. */
   checkpointer?: BaseCheckpointSaver;
+  /** Phase 6: optional test runner & target URL. */
+  testRunner?: TestRunner;
+  targetUrl?: string;
+  /** Phase 7: budgets, timeouts, recursion & resilience overrides. */
+  budget?: Partial<RunBudget>;
+  phaseTimeoutMs?: number;
+  recursionLimit?: number;
+  circuitBreakers?: CircuitBreakerRegistry;
+  maxRetries?: number;
 };
 
 export type RunResult = {
@@ -70,6 +100,7 @@ type LiveSession = {
  * graph from the persisted phase index instead (see `resumeWithoutSession`).
  */
 const sessions = new Map<string, LiveSession>();
+const activeControllers = new Map<string, AbortController>();
 
 export function hasLiveSession(runId: string): boolean {
   return sessions.has(runId);
@@ -77,11 +108,28 @@ export function hasLiveSession(runId: string): boolean {
 
 /** Clear every in-memory session — used by tests and by the CLI after a run. */
 export function resetRunSessions(): void {
+  for (const controller of activeControllers.values()) {
+    try {
+      controller.abort();
+    } catch {
+      // ignore
+    }
+  }
+  activeControllers.clear();
   sessions.clear();
 }
 
+function initialSecrets(env: Env = process.env): string[] {
+  const out = new Set<string>([...observabilitySecrets(env), ...authSecrets(env)]);
+  for (const [k, v] of Object.entries(env)) {
+    if (v && v.length >= 4 && /(KEY|SECRET|TOKEN|HASH)/i.test(k)) out.add(v);
+  }
+  return [...out];
+}
+
 function managerFor(req: RunRequest, secrets: string[] = []): RunManager {
-  return new RunManager(req.runsRoot ?? runsRoot(), secrets);
+  const merged = [...new Set([...initialSecrets(req.env ?? process.env), ...secrets])];
+  return new RunManager(req.runsRoot ?? runsRoot(), merged);
 }
 
 function markPhase(run: RunMetadata, step: number, patch: Partial<PhaseState>): RunMetadata {
@@ -124,6 +172,7 @@ function graphFactory(args: {
   runDir: string;
   manager: RunManager;
   secretsRef: { value: string[] };
+  signal?: AbortSignal;
   onArtifact?: (relPath: string) => void;
 }) {
   const { req, runId, runDir, manager, secretsRef } = args;
@@ -132,17 +181,42 @@ function graphFactory(args: {
     if (!cached) {
       cached = (async () => {
         const graph = await createOfficeAgentGraph({
+          runId,
           runDir,
           config: req.config,
           env: req.env,
           modelResolver: req.modelResolver,
+          testRunner: req.testRunner,
+          targetUrl: req.targetUrl,
+          signal: args.signal,
+          circuitBreakers: req.circuitBreakers,
+          maxRetries: req.maxRetries,
           onArtifactWritten: (relPath) => {
             args.onArtifact?.(relPath);
             manager.appendTrace(runId, { event: "artifact_written", path: relPath }, secretsRef.value);
           },
+          onFallbackSwitch: (event) => {
+            manager.appendTrace(
+              runId,
+              {
+                event: "model_fallback_switch",
+                agentId: event.agentId,
+                from: event.from,
+                to: event.to,
+                reason: event.reason,
+              },
+              secretsRef.value,
+            );
+            structuredLog(
+              "warn",
+              "model_fallback_switch",
+              { runId, agentId: event.agentId, from: event.from, to: event.to },
+              secretsRef.value,
+            );
+          },
         });
-        secretsRef.value = graph.secrets;
-        manager.withSecrets(graph.secrets);
+        secretsRef.value = [...new Set([...secretsRef.value, ...graph.secrets])];
+        manager.withSecrets(secretsRef.value);
         return {
           invoke: async (input, config) => {
             const aria = graph.aria as unknown as {
@@ -173,9 +247,14 @@ function makePhaseRunner(args: {
   secretsRef: { value: string[] };
   createGraph: () => Promise<PhaseGraph>;
   summaries: Map<string, string>;
+  req: RunRequest;
+  accountant: RunBudgetAccountant;
+  callbacks: unknown[];
+  signal: AbortSignal;
 }) {
-  const { runId: id, dir, manager, secretsRef, createGraph, summaries } = args;
+  const { runId: id, dir, manager, secretsRef, createGraph, summaries, req, accountant, callbacks, signal } = args;
   return async (step: number, phase: PhaseState) => {
+    accountant.assertWithinBudget();
     const current = manager.loadRun(id);
     const plan = buildGatePlan(current.iterations).phases[step];
     if (!plan) throw new Error(`No phase plan for step ${step} in run ${id}`);
@@ -187,11 +266,22 @@ function makePhaseRunner(args: {
       deps: {
         createGraph,
         run: () => manager.loadRun(id),
+        testRunner: req.testRunner,
+        targetUrl: req.targetUrl,
+        callbacks,
+        recursionLimit: req.recursionLimit,
+        signal,
+        phaseTimeoutMs: req.phaseTimeoutMs,
         onPhaseStart: () => {
           manager.mutateRun(id, (r) =>
-            checkpoint(markPhase(r, step, { status: "running", startedAt: new Date().toISOString() }), phase.id, "phase_started"),
+            checkpoint(
+              markPhase(r, step, { status: "running", startedAt: new Date().toISOString() }),
+              phase.id,
+              "phase_started",
+            ),
           );
           manager.appendTrace(id, { event: "phase_started", phaseId: phase.id, step }, secretsRef.value);
+          structuredLog("info", "phase_started", { runId: id, phaseId: phase.id, step }, secretsRef.value);
         },
         onArtifact: (relPath) => {
           manager.mutateRun(id, (r) => ({
@@ -206,16 +296,47 @@ function makePhaseRunner(args: {
           manager.appendTrace(id, { event: "artifact_synthesized", path: relPath, kind }, secretsRef.value);
           manager.mutateRun(id, (r) => ({ ...r, artifacts: [...new Set([...r.artifacts, relPath])].sort() }));
         },
+        onTddCheck: (info) => {
+          manager.appendTrace(
+            id,
+            {
+              event: "tdd_check",
+              iteration: info.iteration,
+              tddVerified: info.tddVerified,
+              ...(info.reason ? { reason: info.reason } : {}),
+            },
+            secretsRef.value,
+          );
+        },
+        onTestUnavailable: (info) => {
+          manager.appendTrace(
+            id,
+            {
+              event: "test_execution_unavailable",
+              iteration: info.iteration,
+              status: info.status,
+              reason: info.reason,
+            },
+            secretsRef.value,
+          );
+        },
       },
     });
 
+    accountant.assertWithinBudget();
+
+    const usageSnapshot = accountant.snapshot();
     manager.mutateRun(id, (r) => {
       const manifest = collectArtifacts(dir, id);
       const written = manifest.files.map((f) => f.path);
       const phases = r.phases.map((p, index) =>
         index === step ? { ...p, summary: execution.summary, artifacts: written } : p,
       );
-      return checkpoint({ ...r, phases, artifacts: written, stepIndex: step }, phase.id, "phase_completed");
+      return checkpoint(
+        { ...r, phases, artifacts: written, stepIndex: step, usage: usageSnapshot },
+        phase.id,
+        "phase_completed",
+      );
     });
     manager.appendTrace(
       id,
@@ -225,7 +346,14 @@ function makePhaseRunner(args: {
         summary: execution.summary,
         missing: execution.missingAfter,
         degraded: execution.degraded ?? null,
+        usage: usageSnapshot,
       },
+      secretsRef.value,
+    );
+    structuredLog(
+      "info",
+      "phase_completed",
+      { runId: id, phaseId: phase.id, budget: usageSnapshot },
       secretsRef.value,
     );
     summaries.set(phase.id, execution.summary);
@@ -316,6 +444,7 @@ export async function executeAgentRun(req: RunRequest): Promise<RunResult> {
   const title = req.title?.trim();
   if (!title) throw new Error("Request title must not be empty");
 
+  const budget = defaultRunBudget(req.budget, req.env ?? process.env);
   const manager = managerFor(req);
   const { run: created, dir } = manager.createRun({
     runId: req.runId,
@@ -325,6 +454,7 @@ export async function executeAgentRun(req: RunRequest): Promise<RunResult> {
     status: req.dryRun ? "dry-run" : "running",
     autoApprove: req.autoApprove ?? false,
     maxGateAttempts: req.maxGateAttempts ?? 3,
+    budget,
   });
   hydrateManager(manager, created.runId);
 
@@ -349,7 +479,14 @@ export async function executeAgentRun(req: RunRequest): Promise<RunResult> {
     requestType: created.requestType,
     iterations: created.iterations,
     autoApprove: created.autoApprove,
+    budget,
   });
+  structuredLog(
+    "info",
+    "run_started",
+    { runId: created.runId, title: created.title, requestType: created.requestType, iterations: created.iterations },
+    manager.secrets,
+  );
 
   return runFrom({ req, manager, run: created, dir, entry: { type: "start" }, predecided: {} });
 }
@@ -370,11 +507,48 @@ async function runFrom(args: {
   const run = args.run;
   const runId = run.runId;
   hydrateManager(manager, runId);
-  const secretsRef = { value: [] as string[] };
+  const secretsRef = { value: [...manager.secrets] };
   const summaries = new Map<string, string>();
   // Rebuilt graphs start from the summaries persisted by earlier phases.
   for (const phase of run.phases) if (phase.summary) summaries.set(phase.id, phase.summary);
-  const createGraph = graphFactory({ req, runId, runDir: dir, manager, secretsRef });
+
+  const controller = new AbortController();
+  activeControllers.set(runId, controller);
+
+  const accountant = new RunBudgetAccountant({
+    budget: req.budget ?? run.budget,
+    initialUsage: run.usage,
+    startedAtMs: Date.now() - (run.usage?.elapsedMs ?? 0),
+    signal: controller.signal,
+    onExhausted: (err, usage) => {
+      manager.appendTrace(
+        runId,
+        { event: "budget_exhausted", metric: err.metric, message: err.message, usage },
+        secretsRef.value,
+      );
+      structuredLog("warn", "budget_exhausted", { runId, metric: err.metric, usage }, secretsRef.value);
+      if (!controller.signal.aborted) {
+        controller.abort(err);
+      }
+    },
+  });
+
+  const callbacks: unknown[] = [
+    accountant.callbackHandler(),
+    ...createLangSmithCallbacks(req.env ?? process.env, {
+      runId,
+      runName: run.title,
+    }),
+  ];
+
+  const createGraph = graphFactory({
+    req,
+    runId,
+    runDir: dir,
+    manager,
+    secretsRef,
+    signal: controller.signal,
+  });
   const hooks = gateHooks(runId, manager, secretsRef);
 
   const graph =
@@ -386,27 +560,64 @@ async function runFrom(args: {
       autoApprove: req.autoApprove ?? run.autoApprove,
       maxGateAttempts: run.maxGateAttempts,
       checkpointer: req.checkpointer,
-      runPhase: makePhaseRunner({ runId, dir, manager, secretsRef, createGraph, summaries }),
+      runPhase: makePhaseRunner({
+        runId,
+        dir,
+        manager,
+        secretsRef,
+        createGraph,
+        summaries,
+        req,
+        accountant,
+        callbacks,
+        signal: controller.signal,
+      }),
       gateSummary: (phaseId: string) => summaries.get(phaseId),
+      gateDiagnostics: (gateId: string) => {
+        if (!gateId.startsWith("G3.") && gateId !== "G4") return { blockers: [], warnings: [] };
+        const manifest = collectArtifacts(dir, runId);
+        return {
+          blockers: securityGateBlockers(manifest),
+          warnings: testEvidenceWarnings(manifest),
+        };
+      },
       ...hooks,
     });
 
   sessions.set(runId, { graph, manager, request: req });
 
   const invoke = graph.invoke.bind(graph) as (input: unknown, config: unknown) => Promise<Record<string, unknown>>;
+  const recursionLimit = req.recursionLimit ?? 80;
   try {
-    const result = args.resume ? await invoke(args.resume, threadConfig(runId)) : await invoke({}, threadConfig(runId));
+    const result = args.resume
+      ? await invoke(args.resume, threadConfig(runId, { recursionLimit }))
+      : await invoke({}, threadConfig(runId, { recursionLimit }));
+    accountant.assertWithinBudget();
     const interrupt = extractInterrupt(result);
     if (interrupt) {
-      const current = manager.loadRun(runId);
+      const usage = accountant.snapshot();
+      const current = manager.mutateRun(runId, (r) => ({ ...r, usage }));
       return { run: current, dir, awaitingGate: interrupt, artifacts: current.artifacts };
     }
     const failed = isFailed(result);
-    if (failed) return failRun({ manager, dir, runId, message: failed, gateFailure: true });
-    return completeRun({ manager, dir, runId, result });
+    if (failed) return failRun({ manager, dir, runId, message: failed, gateFailure: true, usage: accountant.snapshot() });
+    return completeRun({ manager, dir, runId, result, usage: accountant.snapshot() });
   } catch (err) {
+    const usage = accountant.snapshot();
+    const budgetErr = err instanceof BudgetExhaustedError ? err : accountant.exhausted();
+    if (budgetErr) {
+      return failRun({ manager, dir, runId, message: budgetErr.message, budgetExhausted: true, usage });
+    }
+    if (err instanceof RunCancelledError || controller.signal.aborted) {
+      const message = err instanceof Error ? err.message : "Run cancelled";
+      return failRun({ manager, dir, runId, message, cancelled: true, usage });
+    }
     const message = err instanceof Error ? err.message : String(err);
-    return failRun({ manager, dir, runId, message });
+    return failRun({ manager, dir, runId, message, usage });
+  } finally {
+    if (activeControllers.get(runId) === controller) {
+      activeControllers.delete(runId);
+    }
   }
 }
 
@@ -425,13 +636,33 @@ function failRun(args: {
   runId: string;
   message: string;
   gateFailure?: boolean;
+  cancelled?: boolean;
+  budgetExhausted?: boolean;
+  usage?: RunMetadata["usage"];
 }): RunResult {
   const { manager, dir, runId, message } = args;
   const safeMsg = redactSecrets(message, manager.secrets);
-  manager.appendTrace(runId, { event: "run_failed", error: safeMsg, gateFailure: args.gateFailure ?? false });
+  manager.appendTrace(runId, {
+    event: args.cancelled ? "run_cancelled" : "run_failed",
+    error: safeMsg,
+    gateFailure: args.gateFailure ?? false,
+    budgetExhausted: args.budgetExhausted ?? false,
+  });
+  structuredLog(
+    args.cancelled ? "warn" : "error",
+    args.cancelled ? "run_cancelled" : "run_failed",
+    { runId, error: safeMsg },
+    manager.secrets,
+  );
   const run = manager.mutateRun(runId, (r) => {
     const current = r.status === "awaiting_approval" || r.currentGateId ? applyRejectedPending(r) : r;
-    return { ...current, status: "failed" as const, error: safeMsg, currentGateId: null };
+    return {
+      ...current,
+      status: "failed" as const,
+      error: safeMsg,
+      currentGateId: null,
+      ...(args.usage ? { usage: args.usage } : {}),
+    };
   });
   sessions.delete(runId);
   throw Object.assign(new Error(safeMsg), { run, dir });
@@ -442,6 +673,7 @@ function completeRun(args: {
   dir: string;
   runId: string;
   result: Record<string, unknown>;
+  usage?: RunMetadata["usage"];
 }): RunResult {
   const { manager, dir, runId, result } = args;
   const manifest = collectArtifacts(dir, runId);
@@ -451,7 +683,14 @@ function completeRun(args: {
     artifactCount: manifest.files.length,
     complete: manifest.complete,
     artifacts: describeManifest(manifest),
+    ...(args.usage ? { usage: args.usage } : {}),
   });
+  structuredLog(
+    "info",
+    "run_completed",
+    { runId, artifactCount: manifest.files.length, usage: args.usage },
+    manager.secrets,
+  );
   const current = manager.loadRun(runId);
   const counts = gateSummary(current.gates);
   const summary =
@@ -467,6 +706,7 @@ function completeRun(args: {
         summary,
         currentGateId: null,
         stepIndex: r.phases.length,
+        ...(args.usage ? { usage: args.usage } : {}),
         phases: r.phases.map((p) =>
           p.status === "awaiting_approval" || (p.status === "running" && r.gates.find((g) => g.id === p.gateId)?.status === "approved")
             ? { ...p, status: "completed" as const }
@@ -496,15 +736,43 @@ export type ResumeRequest = {
   config?: AgentConfig;
   modelResolver?: ModelResolver;
   autoApprove?: boolean;
+  testRunner?: TestRunner;
+  targetUrl?: string;
+  budget?: Partial<RunBudget>;
+  phaseTimeoutMs?: number;
+  recursionLimit?: number;
+  circuitBreakers?: CircuitBreakerRegistry;
+  maxRetries?: number;
 };
 
 export async function resumeRun(request: ResumeRequest): Promise<ResumeResult> {
-  const manager = hydrateManager(managerFor({ title: "", runsRoot: request.runsRoot }), request.runId);
+  const manager = hydrateManager(managerFor({ title: "", runsRoot: request.runsRoot, env: request.env }), request.runId);
   const run = manager.loadRun(request.runId);
   if (run.status === "completed" || run.status === "failed" || run.status === "dry-run") {
     throw new Error(`Run ${run.runId} is "${run.status}" and accepts no more gate decisions`);
   }
   const pendingGate = gateAwaiting(run, request.gateId ?? run.currentGateId);
+
+  if (request.decision === "approve" && (pendingGate.id.startsWith("G3.") || pendingGate.id === "G4")) {
+    const manifest = collectArtifacts(manager.runDir(run.runId), run.runId);
+    const blockers = securityGateBlockers(manifest);
+    if (blockers.length > 0) {
+      manager.appendTrace(run.runId, {
+        event: "gate_approval_blocked",
+        gateId: pendingGate.id,
+        blockers,
+      });
+      throw Object.assign(
+        new Error(`Gate ${pendingGate.id} approval blocked: ${blockers.join(" ")}`),
+        { code: "SECURITY_BLOCKED", blockers },
+      );
+    }
+  }
+
+  if (request.decision === "reject") {
+    cancelActiveTestRun(run.runId);
+  }
+
   const decided: GateDecision = {
     decision: request.decision,
     reviewer: request.reviewer?.trim() || "operator",
@@ -579,6 +847,64 @@ export async function resumeRun(request: ResumeRequest): Promise<ResumeResult> {
   }
 
   return resumeWithoutSession({ manager, run, pendingGate, decided, request, rework });
+}
+
+export function cancelRun(input: {
+  runId: string;
+  actor?: string;
+  reason?: string;
+  runsRoot?: string;
+}): { run: RunMetadata; alreadyTerminal: boolean } {
+  const manager = hydrateManager(managerFor({ title: "", runsRoot: input.runsRoot }), input.runId);
+  const current = manager.loadRun(input.runId);
+  if (current.status === "completed" || current.status === "failed" || current.status === "dry-run") {
+    return { run: current, alreadyTerminal: true };
+  }
+
+  const controller = activeControllers.get(input.runId);
+  if (controller && !controller.signal.aborted) {
+    controller.abort(new RunCancelledError(input.reason || `Cancelled by ${input.actor || "operator"}`));
+  }
+  const cancelledTest = cancelActiveTestRun(input.runId);
+
+  const now = new Date().toISOString();
+  const actor = input.actor?.trim() || "operator";
+  const reason = redactSecrets(input.reason?.trim() || `Cancelled by ${actor}`, manager.secrets);
+
+  manager.appendTrace(input.runId, {
+    event: "run_cancelled",
+    actor,
+    reason,
+    cancelledTestRun: cancelledTest,
+    at: now,
+  });
+  structuredLog("warn", "run_cancelled", { runId: input.runId, actor, cancelledTest }, manager.secrets);
+
+  const updated = manager.mutateRun(input.runId, (r) => {
+    const withGates = r.status === "awaiting_approval" || r.currentGateId ? applyRejectedPending(r) : r;
+    const phases = withGates.phases.map((p) =>
+      p.status === "running" || p.status === "awaiting_approval"
+        ? { ...p, status: "rejected" as const, finishedAt: p.finishedAt ?? now }
+        : p,
+    );
+    return checkpoint(
+      {
+        ...withGates,
+        phases,
+        status: "failed",
+        error: reason,
+        currentGateId: null,
+        cancelledAt: now,
+        cancelledBy: actor,
+      },
+      withGates.phases[withGates.stepIndex]?.id ?? "cancelled",
+      "run_cancelled",
+    );
+  });
+
+  sessions.delete(input.runId);
+  activeControllers.delete(input.runId);
+  return { run: updated, alreadyTerminal: false };
 }
 
 /**
@@ -699,6 +1025,13 @@ async function resumeWithoutSession(args: {
     config: request.config,
     modelResolver: request.modelResolver,
     autoApprove: request.autoApprove ?? run.autoApprove,
+    testRunner: request.testRunner,
+    targetUrl: request.targetUrl,
+    budget: request.budget ?? run.budget,
+    phaseTimeoutMs: request.phaseTimeoutMs,
+    recursionLimit: request.recursionLimit,
+    circuitBreakers: request.circuitBreakers,
+    maxRetries: request.maxRetries,
   };
   manager.appendTrace(runId, {
     event: "run_resumed",

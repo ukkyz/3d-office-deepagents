@@ -30,6 +30,24 @@ type Phase = {
   artifacts: string[];
 };
 
+type RunBudget = {
+  maxModelCalls: number;
+  maxToolCalls: number;
+  maxWallClockMs: number;
+  maxTokens: number;
+  maxCostUsd: number;
+};
+
+type RunUsage = {
+  modelCalls: number;
+  toolCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  tokens: number;
+  estimatedCostUsd: number;
+  elapsedMs: number;
+};
+
 type Run = {
   runId: string;
   title: string;
@@ -46,6 +64,10 @@ type Run = {
   currentGateId: string | null;
   artifacts: string[];
   checkpoints: { at: string; step: number; phaseId: string; status: string; gateId: string | null }[];
+  budget?: RunBudget;
+  usage?: RunUsage;
+  cancelledAt?: string;
+  cancelledBy?: string;
 };
 
 type RunListEntry = {
@@ -72,6 +94,50 @@ type ArtifactEntry = {
   content: unknown;
 };
 
+type TestCaseRow = {
+  id?: string;
+  testId?: string;
+  title?: string;
+  criterionId: string;
+  phase: "RED" | "GREEN";
+  status?: "passed" | "failed" | "skipped" | "timedOut";
+  passed?: boolean;
+  durationMs: number;
+  message?: string;
+  source?: string;
+};
+
+type TestResultsArtifactContent = {
+  iteration?: number;
+  phase?: "RED" | "GREEN";
+  executed?: boolean;
+  runnerKind?: string;
+  provenance?: string;
+  tddVerified?: boolean;
+  tddReason?: string;
+  total?: number;
+  passed?: number;
+  failed?: number;
+  skipped?: number;
+  cases?: TestCaseRow[];
+};
+
+type TestRunRecord = {
+  testRunId: string;
+  runId: string;
+  kind: "local" | "docker";
+  status: "running" | "passed" | "failed" | "timed_out" | "unavailable" | "cancelled" | "error";
+  executed: boolean;
+  total: number;
+  passed: number;
+  failed: number;
+  durationMs: number;
+  error?: string;
+  cases: TestCaseRow[];
+  startedAt: string;
+  finishedAt?: string | null;
+};
+
 type ArtifactsView = {
   runId: string;
   complete: boolean;
@@ -83,19 +149,25 @@ type ArtifactsView = {
 
 type TraceLine = { ts?: string; event?: string; [key: string]: unknown };
 
+type GateDiagnostics = {
+  blockers: string[];
+  warnings: string[];
+};
+
 const TABS = [
   { id: "playbook", label: "PLAYBOOK.md" },
   { id: "feature", label: "Gherkin" },
   { id: "spec", label: "Playwright spec" },
   { id: "manifest", label: "Manifest" },
+  { id: "tests", label: "Tests" },
 ] as const;
 
 type TabId = (typeof TABS)[number]["id"];
 
 function pillClass(status: string): string {
-  if (status === "approved" || status === "completed") return "pill ok";
-  if (status === "rejected" || status === "failed") return "pill bad";
-  if (status === "awaiting_approval" || status === "running") return "pill warn";
+  if (status === "approved" || status === "completed" || status === "passed") return "pill ok";
+  if (status === "rejected" || status === "failed" || status === "timedOut" || status === "timed_out") return "pill bad";
+  if (status === "awaiting_approval" || status === "running" || status === "unavailable") return "pill warn";
   return "pill";
 }
 
@@ -112,15 +184,31 @@ export default function RunsPage() {
   const [entries, setEntries] = useState<RunListEntry[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<{ run: Run; trace: TraceLine[]; awaitingGateId: string | null } | null>(null);
+  const [detail, setDetail] = useState<{
+    run: Run;
+    trace: TraceLine[];
+    awaitingGateId: string | null;
+    gateDiagnostics: GateDiagnostics;
+    testRuns: TestRunRecord[];
+  } | null>(null);
   const [artifacts, setArtifacts] = useState<ArtifactsView | null>(null);
   const [tab, setTab] = useState<TabId>("playbook");
   const [selectedArtifact, setSelectedArtifact] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [reviewer, setReviewer] = useState("operator");
+  const [testGrep, setTestGrep] = useState("");
   const [busy, setBusy] = useState(false);
+  const [testBusy, setTestBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
+
+  useEffect(() => {
+    getJson<{ authenticated: boolean; session: { user: string } | null }>("/api/auth/session")
+      .then((s) => {
+        if (s.session?.user) setReviewer(s.session.user);
+      })
+      .catch(() => {});
+  }, []);
 
   const loadList = useCallback(async () => {
     try {
@@ -137,10 +225,22 @@ export default function RunsPage() {
   const loadDetail = useCallback(async (runId: string) => {
     try {
       const [detailBody, artifactBody] = await Promise.all([
-        getJson<{ run: Run; trace: TraceLine[]; awaitingGateId: string | null }>(`/api/runs/${runId}`),
+        getJson<{
+          run: Run;
+          trace: TraceLine[];
+          awaitingGateId: string | null;
+          gateDiagnostics?: GateDiagnostics;
+          testRuns?: TestRunRecord[];
+        }>(`/api/runs/${runId}`),
         getJson<ArtifactsView>(`/api/runs/${runId}/artifacts`),
       ]);
-      setDetail({ run: detailBody.run, trace: detailBody.trace, awaitingGateId: detailBody.awaitingGateId });
+      setDetail({
+        run: detailBody.run,
+        trace: detailBody.trace,
+        awaitingGateId: detailBody.awaitingGateId,
+        gateDiagnostics: detailBody.gateDiagnostics ?? { blockers: [], warnings: [] },
+        testRuns: detailBody.testRuns ?? [],
+      });
       setArtifacts(artifactBody);
       setSelectedArtifact((current) =>
         current && artifactBody.artifacts.some((a) => a.path === current) ? current : artifactBody.artifacts[0]?.path ?? null,
@@ -194,12 +294,43 @@ export default function RunsPage() {
     }
   };
 
+  const cancelCurrentRun = async () => {
+    if (!selectedId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await sendJson(`/api/runs/${selectedId}/cancel`, "POST", { reason: "Cancelled from console UI" });
+      await Promise.all([loadList(), loadDetail(selectedId)]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const triggerTestRun = async () => {
+    if (!selectedId) return;
+    setTestBusy(true);
+    setError(null);
+    try {
+      await sendJson(`/api/runs/${selectedId}/tests`, "POST", {
+        ...(testGrep.trim() ? { grep: testGrep.trim() } : {}),
+      });
+      await loadDetail(selectedId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestBusy(false);
+    }
+  };
+
   const content = useMemo(() => {
     if (!artifacts) return "";
     if (tab === "playbook") return artifacts.playbook.markdown;
     if (tab === "feature") return artifacts.playbook.feature;
     if (tab === "spec") return artifacts.playbook.spec;
-    return artifacts.playbook.manifestJson;
+    if (tab === "manifest") return artifacts.playbook.manifestJson;
+    return "";
   }, [artifacts, tab]);
 
   const artifactJson = useMemo(() => {
@@ -207,6 +338,47 @@ export default function RunsPage() {
     if (!match) return "";
     return typeof match.content === "string" ? match.content : JSON.stringify(match.content, null, 2);
   }, [artifacts, selectedArtifact]);
+
+  const testSummary = useMemo(() => {
+    const resultArtifacts = (artifacts?.artifacts ?? [])
+      .filter((a) => a.kind === "test-results" && a.content && typeof a.content === "object")
+      .map((a) => ({ path: a.file, data: a.content as TestResultsArtifactContent }));
+
+    const artifactCases: TestCaseRow[] = [];
+    for (const entry of resultArtifacts) {
+      for (const c of entry.data.cases ?? []) {
+        artifactCases.push({ ...c, source: entry.path });
+      }
+    }
+
+    const liveRuns = detail?.testRuns ?? [];
+    const liveCases: TestCaseRow[] = [];
+    for (const tr of liveRuns) {
+      for (const c of tr.cases ?? []) {
+        liveCases.push({ ...c, source: tr.testRunId });
+      }
+    }
+
+    const latestArtifact = resultArtifacts[resultArtifacts.length - 1]?.data ?? null;
+    const latestLive = liveRuns[0] ?? null;
+    const runningLive = liveRuns.find((tr) => tr.status === "running") ?? null;
+    const unavailable =
+      latestArtifact?.provenance === "execution unavailable" ||
+      latestLive?.status === "unavailable" ||
+      latestLive?.executed === false;
+
+    return {
+      resultArtifacts,
+      cases: artifactCases.length > 0 ? artifactCases : liveCases,
+      latestArtifact,
+      latestLive,
+      runningLive,
+      unavailable,
+    };
+  }, [artifacts, detail]);
+
+  const gateBlocked = (detail?.gateDiagnostics.blockers.length ?? 0) > 0;
+  const canCancel = detail?.run.status === "running" || detail?.run.status === "awaiting_approval";
 
   return (
     <div>
@@ -333,12 +505,31 @@ export default function RunsPage() {
                     </div>
                   </div>
                   <span className="right" />
+                  {canCancel && (
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={busy}
+                      onClick={cancelCurrentRun}
+                      data-testid="cancel-run-button"
+                    >
+                      Cancel run
+                    </button>
+                  )}
                   <a className="badge" href={`/api/runs/${detail.run.runId}/bundle`} data-testid="bundle-download">
                     download bundle .zip
                   </a>
                 </div>
                 {detail.run.summary && <p className="muted">{detail.run.summary}</p>}
                 {detail.run.error && <div className="notice bad">{detail.run.error}</div>}
+                {detail.run.usage && detail.run.budget && (
+                  <div className="small muted mono" style={{ marginTop: 8 }} data-testid="run-budget-usage">
+                    Budget: models {detail.run.usage.modelCalls}/{detail.run.budget.maxModelCalls} · tools{" "}
+                    {detail.run.usage.toolCalls}/{detail.run.budget.maxToolCalls} · tokens{" "}
+                    {detail.run.usage.tokens}/{detail.run.budget.maxTokens} · est. $
+                    {detail.run.usage.estimatedCostUsd.toFixed(4)}/${detail.run.budget.maxCostUsd}
+                  </div>
+                )}
               </div>
 
               {pendingGate && (
@@ -350,6 +541,16 @@ export default function RunsPage() {
                     Phase <span className="mono">{pendingGate.phaseId}</span> · review {pendingGate.attempt} · opened{" "}
                     {formatWhen(pendingGate.openedAt)}
                   </p>
+                  {detail.gateDiagnostics.blockers.length > 0 && (
+                    <div className="notice bad" data-testid="gate-security-blockers">
+                      <strong>Approval blocked:</strong> {detail.gateDiagnostics.blockers.join(" ")}
+                    </div>
+                  )}
+                  {detail.gateDiagnostics.warnings.length > 0 && (
+                    <div className="notice warn" data-testid="gate-test-warnings">
+                      {detail.gateDiagnostics.warnings.join(" ")}
+                    </div>
+                  )}
                   <div className="two-col">
                     <div>
                       <h3>Criteria</h3>
@@ -371,7 +572,7 @@ export default function RunsPage() {
                       </ul>
                     </div>
                     <div>
-                      <label htmlFor="gate-reviewer">Reviewer</label>
+                      <label htmlFor="gate-reviewer">Reviewer (signed-in identity)</label>
                       <input
                         id="gate-reviewer"
                         value={reviewer}
@@ -387,7 +588,12 @@ export default function RunsPage() {
                         data-testid="gate-note"
                       />
                       <div className="row gap" style={{ marginTop: 10 }}>
-                        <button className="primary" disabled={busy} onClick={() => decide("approve")} data-testid="gate-approve">
+                        <button
+                          className="primary"
+                          disabled={busy || gateBlocked}
+                          onClick={() => decide("approve")}
+                          data-testid="gate-approve"
+                        >
                           Approve &amp; resume
                         </button>
                         <button className="danger" disabled={busy} onClick={() => decide("reject")} data-testid="gate-reject">
@@ -474,7 +680,7 @@ export default function RunsPage() {
           <h2 style={{ marginTop: 24 }}>Artifacts</h2>
           <p className="muted small">
             {artifacts.complete ? (
-              <span className="ok">All six core artifacts present.</span>
+              <span className="ok">All core artifacts present.</span>
             ) : (
               <span className="warn">Missing: {artifacts.missing.join(", ")}</span>
             )}{" "}
@@ -539,9 +745,118 @@ export default function RunsPage() {
               </button>
             ))}
           </div>
-          <pre style={{ maxHeight: 560, overflow: "auto" }} data-testid="artifact-preview">
-            {content}
-          </pre>
+
+          {tab === "tests" ? (
+            <div className="card" data-testid="tests-panel">
+              <div className="toolbar" style={{ marginBottom: 10 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>
+                    Playwright Execution &amp; TDD Verification{" "}
+                    <span
+                      className={
+                        testSummary.latestArtifact?.tddVerified
+                          ? "pill ok"
+                          : testSummary.unavailable
+                            ? "pill warn"
+                            : "pill"
+                      }
+                      data-testid="tdd-verified-badge"
+                    >
+                      {testSummary.latestArtifact?.tddVerified
+                        ? "RED → GREEN verified"
+                        : testSummary.unavailable
+                          ? "execution unavailable"
+                          : "TDD unverified"}
+                    </span>
+                  </h3>
+                  <div className="small muted">
+                    {testSummary.latestArtifact?.provenance ??
+                      (testSummary.latestLive
+                        ? `Live test run (${testSummary.latestLive.kind}): ${testSummary.latestLive.status}`
+                        : "No test execution recorded yet.")}
+                    {testSummary.latestArtifact?.tddReason ? ` · ${testSummary.latestArtifact.tddReason}` : ""}
+                  </div>
+                </div>
+                <span className="right" />
+                <input
+                  value={testGrep}
+                  onChange={(e) => setTestGrep(e.target.value)}
+                  placeholder="grep e.g. @G3.1"
+                  style={{ width: 180 }}
+                  data-testid="tests-grep-input"
+                />
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={testBusy || Boolean(testSummary.runningLive)}
+                  onClick={triggerTestRun}
+                  data-testid="run-tests-button"
+                >
+                  {testSummary.runningLive ? "Running…" : "Run tests"}
+                </button>
+              </div>
+
+              {testSummary.runningLive && (
+                <div className="notice warn" data-testid="tests-live-status">
+                  Test run <code className="mono">{testSummary.runningLive.testRunId}</code> is running (
+                  {testSummary.runningLive.kind})…
+                </div>
+              )}
+
+              {testSummary.unavailable && (
+                <div className="notice warn" data-testid="tests-unavailable">
+                  Execution unavailable: {testSummary.latestLive?.error || testSummary.latestArtifact?.tddReason || "Real test runner disabled or unavailable."}
+                </div>
+              )}
+
+              <div className="tablewrap">
+                <table data-testid="tests-table">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>Criterion</th>
+                      <th>Phase</th>
+                      <th>Status</th>
+                      <th>Duration</th>
+                      <th>Message</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {testSummary.cases.map((c, idx) => {
+                      const id = c.id ?? c.testId ?? `case-${idx + 1}`;
+                      const statusLabel = c.status ?? (c.passed ? "passed" : "failed");
+                      return (
+                        <tr key={`${id}-${c.phase}-${idx}`}>
+                          <td className="mono small">{id}</td>
+                          <td className="mono small">{c.criterionId}</td>
+                          <td>
+                            <span className={c.phase === "RED" ? "pill warn" : "pill ok"}>{c.phase}</span>
+                          </td>
+                          <td>
+                            <span className={pillClass(statusLabel)}>{statusLabel}</span>
+                          </td>
+                          <td className="mono small">{c.durationMs}ms</td>
+                          <td className="small muted">{c.message ?? "—"}</td>
+                        </tr>
+                      );
+                    })}
+                    {testSummary.cases.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="muted">
+                          No executed test cases recorded. Enable <code className="mono">DEEPAGENTS_TEST_EXECUTION=local</code>{" "}
+                          or <code className="mono">docker</code> and click Run tests.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : (
+            <pre style={{ maxHeight: 560, overflow: "auto" }} data-testid="artifact-preview">
+              {content}
+            </pre>
+          )}
         </>
       )}
 

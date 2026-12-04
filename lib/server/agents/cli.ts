@@ -14,7 +14,7 @@ import path from "node:path";
 import { executeAgentRun, hasLiveSession, resumeRun, type RunResult } from "./runner";
 import { RunManager, runsRoot } from "./runs";
 import { buildPlaybook, gateLine, persistPlaybook } from "./playbook";
-import { listRunEntries } from "./service";
+import { cancelRunService, listRunEntries, startRunTestsService } from "./service";
 
 function printHelp(): void {
   console.log(
@@ -27,6 +27,8 @@ function printHelp(): void {
       "  status <runId>                          Show one run, its gates and artifacts",
       "  approve <runId> <gateId>                Approve a gate and resume the run",
       "  reject <runId> <gateId>                 Reject a gate (rework or fail the run)",
+      "  tests <runId> [--grep <tag>]            Execute Playwright tests for a run",
+      "  cancel <runId>                          Cancel an active or paused run",
       "  bundle <runId> [--out <dir>]            Write PLAYBOOK.md + ZIP bundle",
       "",
       "Options:",
@@ -35,8 +37,11 @@ function printHelp(): void {
       "  --run-id <id>                           Explicit run ID",
       "  --auto-approve                          Approve every gate automatically",
       "  --max-gate-attempts <n>                 Reviews per gate before failing (default: 3)",
-      "  --note <text>                           Decision note (approve/reject)",
+      "  --note <text>                           Decision note (approve/reject/cancel)",
       "  --reviewer <name>                       Reviewer recorded on the gate",
+      "  --grep <pattern>                        Playwright test grep filter (tests)",
+      "  --spec <path>                           Spec path relative to run dir (tests)",
+      "  --url <baseUrl>                         Target base URL for test execution",
       "  --runs-dir <dir>                        Run store (default: DEEPAGENTS_RUNS_DIR or ./runs)",
       "  --dry-run                               Inspect agent graph & bindings without calling LLMs",
       "  --json                                  Output JSON result",
@@ -57,13 +62,16 @@ type Parsed = {
   maxGateAttempts: number;
   note?: string;
   reviewer?: string;
+  grep?: string;
+  specs: string[];
+  url?: string;
   runsDir?: string;
   outDir?: string;
   json: boolean;
   help: boolean;
 };
 
-const COMMANDS = new Set(["list", "status", "approve", "reject", "bundle"]);
+const COMMANDS = new Set(["list", "status", "approve", "reject", "tests", "cancel", "bundle"]);
 
 function parseArgs(argv: string[]): Parsed {
   const args = argv.slice(2);
@@ -76,6 +84,7 @@ function parseArgs(argv: string[]): Parsed {
     dryRun: false,
     autoApprove: false,
     maxGateAttempts: 3,
+    specs: [],
     json: false,
     help: false,
   };
@@ -110,6 +119,9 @@ function parseArgs(argv: string[]): Parsed {
     } else if (arg === "--run-id" && args[index + 1]) out.runId = args[++index];
     else if (arg === "--note" && args[index + 1]) out.note = args[++index];
     else if (arg === "--reviewer" && args[index + 1]) out.reviewer = args[++index];
+    else if (arg === "--grep" && args[index + 1]) out.grep = args[++index];
+    else if (arg === "--spec" && args[index + 1]) out.specs.push(args[++index]);
+    else if (arg === "--url" && args[index + 1]) out.url = args[++index];
     else if (arg === "--runs-dir" && args[index + 1]) out.runsDir = args[++index];
     else if (arg === "--out" && args[index + 1]) out.outDir = args[++index];
     else if (!arg.startsWith("-")) out.positionals.push(arg);
@@ -227,6 +239,58 @@ async function main(): Promise<void> {
     const runId = opts.positionals[0];
     if (!runId) throw new Error("bundle needs a runId");
     printBundles(runId, opts.outDir);
+    return;
+  }
+
+  if (opts.command === "tests") {
+    const runId = opts.positionals[0];
+    if (!runId) throw new Error("tests needs a runId");
+    const started = startRunTestsService({
+      runId,
+      specPath: opts.specs[0],
+      grep: opts.grep,
+      targetUrl: opts.url,
+      triggeredBy: "cli",
+      root: runsRoot(),
+    });
+    if (!started) throw new Error(`Run "${runId}" not found`);
+    const result = await started.done;
+    if (opts.json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    console.log(
+      `Test run ${result.testRunId} [${result.status}] (${result.kind}): ` +
+        `${result.passed} passed, ${result.failed} failed, ${result.total} total (executed=${result.executed})`,
+    );
+    if (result.error) console.log(`Error: ${result.error}`);
+    for (const c of result.cases) {
+      console.log(
+        `  - ${c.testId} [${c.phase}:${c.passed ? "PASS" : "FAIL"}] ${c.title} (${c.durationMs}ms)${c.message ? ` — ${c.message}` : ""}`,
+      );
+    }
+    return;
+  }
+
+  if (opts.command === "cancel") {
+    const runId = opts.positionals[0];
+    if (!runId) throw new Error("cancel needs a runId");
+    const result = cancelRunService({
+      runId,
+      actor: opts.reviewer ?? "cli",
+      reason: opts.note,
+      root: runsRoot(),
+    });
+    if (!result) throw new Error(`Run "${runId}" not found`);
+    if (opts.json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    console.log(
+      result.alreadyTerminal
+        ? `Run ${result.run.runId} already in terminal state [${result.run.status}].`
+        : `Run ${result.run.runId} cancelled [${result.run.status}]: ${result.run.error ?? ""}`,
+    );
     return;
   }
 

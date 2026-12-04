@@ -77,7 +77,7 @@ export function resolveBinding(agent: OfficeAgent, config: AgentConfig, env: Env
       });
       Object.assign(merged, identity);
     }
-    Object.assign(merged, stripUndefined({ temperature: layer.temperature, maxTokens: layer.maxTokens }));
+    Object.assign(merged, stripUndefined({ temperature: layer.temperature, maxTokens: layer.maxTokens, fallback: layer.fallback }));
   }
   if (provider) merged.provider = provider;
   if (!merged.provider || !merged.model) return null;

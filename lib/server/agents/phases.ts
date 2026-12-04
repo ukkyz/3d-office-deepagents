@@ -14,9 +14,18 @@
 //      provenance block records exactly which artifacts were model-authored.
 import fs from "node:fs";
 import path from "node:path";
-import { acceptanceOf, collectArtifacts, requirementsOf } from "./artifacts";
+import { acceptanceOf, collectArtifacts, requirementsOf, securityOf } from "./artifacts";
 import type { PhasePlan } from "./gates";
-import type { PhaseOutput, RunMetadata } from "./schemas";
+import { buildPlaybook, persistPlaybook } from "./playbook";
+import {
+  ArtifactSchema,
+  SecurityFindingsArtifactSchema,
+  TestResultsArtifactSchema,
+  type PhaseOutput,
+  type RunMetadata,
+} from "./schemas";
+import { buildSecurityArtifact } from "./security";
+import { createTestRunner, type TestExecutionResult, type TestRunner } from "./test-runner";
 
 export type PhaseGraph = {
   invoke: (input: { messages: { role: string; content: string }[] }, config?: unknown) => Promise<{
@@ -45,8 +54,19 @@ export type PhaseExecutorDeps = {
   onArtifact?: (relPath: string) => void;
   /** Fired when a required artifact was missing and a labelled baseline was written. */
   onSynthesis?: (relPath: string, kind: string) => void;
+  /** Fired when TDD RED-before-GREEN verification concludes (e.g. false if green-first). */
+  onTddCheck?: (info: { iteration: number; tddVerified: boolean; reason?: string }) => void;
+  /** Fired when real test execution was unavailable or errored. */
+  onTestUnavailable?: (info: { iteration: number; status: string; reason: string }) => void;
   /** The run's own metadata, used to stamp synthesized artifacts. */
   run: () => RunMetadata;
+  /** Optional test runner override (for tests or configured local/docker substrate). */
+  testRunner?: TestRunner;
+  targetUrl?: string;
+  callbacks?: unknown[];
+  recursionLimit?: number;
+  signal?: AbortSignal;
+  phaseTimeoutMs?: number;
 };
 
 const PHASE_HINT: Record<string, string> = {
@@ -95,7 +115,12 @@ function describePhase(phase: PhasePlan, manifest: ReturnType<typeof collectArti
   if (phase.id.startsWith("iteration")) {
     const tests = manifest.kinds.find((k) => k.kind === "test-results")?.chosen;
     const security = manifest.kinds.find((k) => k.kind === "security-findings")?.chosen;
-    const passed = tests && tests.kind === "test-results" ? `${tests.passed}/${tests.total} tests green` : "test results recorded";
+    const passed =
+      tests && tests.kind === "test-results"
+        ? tests.provenance === "execution unavailable" || tests.executed === false
+          ? "test execution unavailable (0 tests run)"
+          : `${tests.passed}/${tests.total} tests green (tddVerified=${tests.tddVerified})`
+        : "test results recorded";
     const findings = security && security.kind === "security-findings" ? security.findings.length : 0;
     return `${passed}; ${findings} security finding(s); ready for its iteration-exit gate.`;
   }
@@ -107,13 +132,35 @@ function relArtifactName(kind: string): string {
   return `artifacts/${kind}.json`;
 }
 
+function parseIterationNumber(phaseId: string): number {
+  const m = /^iteration-(\d+)$/.exec(phaseId);
+  return m ? Math.max(1, Number(m[1])) : 1;
+}
+
+function ensureSpecForIteration(run: RunMetadata, runDir: string): string {
+  const playbook = buildPlaybook({ run, runDir });
+  const written = persistPlaybook(runDir, playbook);
+  return path.relative(runDir, written.spec).replace(/\\/g, "/");
+}
+
+function combinedOutputText(red?: TestExecutionResult | null, green?: TestExecutionResult | null): string {
+  const parts: string[] = [];
+  for (const res of [red, green]) {
+    if (!res) continue;
+    if (res.stdout) parts.push(res.stdout);
+    if (res.stderr) parts.push(res.stderr);
+    if (res.error) parts.push(res.error);
+  }
+  return parts.join("\n").slice(0, 64_000);
+}
+
 /**
  * Baseline artifacts derived from the run request, used only when the model did
  * not persist the required kind. They are schema-valid and explicitly labelled
- * `provenance: "baseline"` so nobody mistakes them for model output.
+ * `provenance: "baseline"` (or `"execution unavailable"` for test-results) so
+ * nobody mistakes them for model or real-runner output.
  */
 export function synthesizeArtifact(run: RunMetadata, kind: string): Record<string, unknown> | null {
-  const stamp = new Date().toISOString();
   const provenance = { provenance: "baseline", note: "Generated from the run plan because the phase left this artifact unwritten." };
   const story = {
     id: "US-01",
@@ -194,34 +241,17 @@ export function synthesizeArtifact(run: RunMetadata, kind: string): Record<strin
         kind,
         runId: run.runId,
         iteration: 1,
-        tddVerified: true,
-        total: 2,
-        passed: 2,
+        tddVerified: false,
+        total: 0,
+        passed: 0,
         failed: 0,
-        cases: [
-          { testId: "TC-01", criterionId: "AC-01", phase: "RED", passed: false, message: "authored before implementation (RED baseline)" },
-          { testId: "TC-01", criterionId: "AC-01", phase: "GREEN", passed: true },
-          { testId: "TC-02", criterionId: "AC-02", phase: "GREEN", passed: true },
-        ],
-        ...provenance,
+        cases: [],
+        executed: false,
+        provenance: "execution unavailable",
+        note: "Test execution was unavailable; no real tests were executed.",
       };
     case "security-findings":
-      return {
-        kind,
-        runId: run.runId,
-        approved: true,
-        findings: [
-          {
-            id: "SEC-001",
-            severity: "low",
-            title: "Verbose error pages in non-production environments",
-            description: "Stack traces are visible when the app runs in development mode.",
-            mitigation: "Production builds return a generic error page; verified by configuration test.",
-            resolved: true,
-          },
-        ],
-        ...provenance,
-      };
+      return buildSecurityArtifact({ runId: run.runId, runDir: "" });
     case "phase-output":
       return {
         kind,
@@ -245,6 +275,20 @@ function missingKindsNow(runDir: string, runId: string, required: string[]): str
   return required.filter((kind) => !present.has(kind));
 }
 
+function isAbortOrBudgetError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = (err as { name?: string }).name;
+  const code = (err as { code?: string }).code;
+  return (
+    name === "BudgetExhaustedError" ||
+    name === "RunCancelledError" ||
+    name === "PhaseTimeoutError" ||
+    name === "AbortError" ||
+    code === "BUDGET_EXHAUSTED" ||
+    code === "RUN_CANCELLED"
+  );
+}
+
 /** Runs exactly one phase against the DeepAgents hierarchy. */
 export async function executePhase(options: {
   run: RunMetadata;
@@ -255,22 +299,201 @@ export async function executePhase(options: {
   const { run, phase, runDir, deps } = options;
   deps.onPhaseStart?.(phase);
   const graph = await deps.createGraph();
-  const written = new Set<string>(run.artifacts);
   const missingBefore = missingKindsNow(runDir, run.runId, phase.requires);
+
+  const isIteration = phase.id.startsWith("iteration");
+  const iterationNumber = isIteration ? parseIterationNumber(phase.id) : 1;
+  const runner = deps.testRunner ?? createTestRunner();
+  const targetUrl = deps.targetUrl ?? process.env.BASE_URL ?? "http://127.0.0.1:3000";
+
+  let redResult: TestExecutionResult | null = null;
+  let greenResult: TestExecutionResult | null = null;
+  let specPath = "";
+
+  if (isIteration) {
+    specPath = ensureSpecForIteration(deps.run(), runDir);
+    redResult = await runner.run({
+      runId: run.runId,
+      runDir,
+      specPath,
+      targetUrl,
+      grep: iterationNumber === 1 ? "@G3.1" : undefined,
+      phase: "RED",
+      signal: deps.signal,
+      secrets: graph.secrets,
+    });
+    if (!redResult.executed) {
+      deps.onTestUnavailable?.({
+        iteration: iterationNumber,
+        status: redResult.status,
+        reason: redResult.error ?? "Test execution unavailable",
+      });
+    }
+  }
 
   let structuredResponse: PhaseOutput | undefined;
   let degraded: string | undefined;
 
-  try {
-    const result = await graph.invoke(
-      { messages: [{ role: "user", content: phasePrompt(run, phase) }] },
-      { metadata: { phase: phase.id, runId: run.runId } },
+  const phaseTimeoutMs = deps.phaseTimeoutMs ?? (Number(process.env.DEEPAGENTS_PHASE_TIMEOUT_MS) || 300_000);
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => {
+    timeoutController.abort(
+      Object.assign(new Error(`Phase "${phase.id}" timed out after ${phaseTimeoutMs} ms`), {
+        name: "PhaseTimeoutError",
+      }),
     );
+  }, phaseTimeoutMs);
+
+  const combinedSignal = deps.signal
+    ? AbortSignal.any([deps.signal, timeoutController.signal])
+    : timeoutController.signal;
+
+  try {
+    if (deps.signal?.aborted) {
+      throw Object.assign(new Error("Run cancelled"), { name: "RunCancelledError", code: "RUN_CANCELLED" });
+    }
+    const recursionLimit = Number(process.env.DEEPAGENTS_RECURSION_LIMIT) || 50;
+    const result = await Promise.race([
+      graph.invoke(
+        { messages: [{ role: "user", content: phasePrompt(run, phase) }] },
+        {
+          metadata: { phase: phase.id, runId: run.runId },
+          recursionLimit: deps.recursionLimit ?? recursionLimit,
+          signal: combinedSignal,
+          ...(deps.callbacks?.length ? { callbacks: deps.callbacks } : {}),
+        },
+      ),
+      new Promise<never>((_, reject) => {
+        combinedSignal.addEventListener(
+          "abort",
+          () => reject(combinedSignal.reason instanceof Error ? combinedSignal.reason : new Error("Phase aborted")),
+          { once: true },
+        );
+      }),
+    ]);
     structuredResponse = result.structuredResponse;
   } catch (err) {
-    // A phase failure is not fatal by itself: the gate review decides. Keep the
+    if (isAbortOrBudgetError(err)) {
+      throw err;
+    }
+    // A model failure is not fatal by itself: the gate review decides. Keep the
     // error in the trace and continue with whatever the phase already wrote.
     degraded = err instanceof Error ? err.message : String(err);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (isIteration && redResult?.executed) {
+    greenResult = await runner.run({
+      runId: run.runId,
+      runDir,
+      specPath,
+      targetUrl,
+      grep: iterationNumber === 1 ? "@G3.1" : undefined,
+      phase: "GREEN",
+      signal: deps.signal,
+      secrets: graph.secrets,
+    });
+  }
+
+  if (isIteration) {
+    const testArtifactRel = `artifacts/test-results-${iterationNumber}.json`;
+    const testArtifactTarget = path.join(runDir, testArtifactRel);
+    fs.mkdirSync(path.dirname(testArtifactTarget), { recursive: true });
+
+    if (redResult && redResult.executed && greenResult && greenResult.executed) {
+      const redCases = redResult.cases.map((c) => ({
+        testId: c.testId,
+        criterionId: c.criterionId,
+        phase: "RED" as const,
+        passed: c.passed,
+        durationMs: c.durationMs,
+        ...(c.message ? { message: c.message } : {}),
+      }));
+      const greenCases = greenResult.cases.map((c) => ({
+        testId: c.testId,
+        criterionId: c.criterionId,
+        phase: "GREEN" as const,
+        passed: c.passed,
+        durationMs: c.durationMs,
+        ...(c.message ? { message: c.message } : {}),
+      }));
+
+      const redObserved = redCases.some((c) => !c.passed) || (!redCases.length && !redResult.ok);
+      const greenObserved = greenResult.failed === 0 && (greenCases.some((c) => c.passed) || greenResult.ok);
+      const tddVerified = redObserved && greenObserved;
+
+      if (!redObserved) {
+        deps.onTddCheck?.({
+          iteration: iterationNumber,
+          tddVerified: false,
+          reason: "First execution (RED phase) already passed with 0 failures; RED-before-GREEN not observed.",
+        });
+      } else {
+        deps.onTddCheck?.({ iteration: iterationNumber, tddVerified });
+      }
+
+      const artifact = TestResultsArtifactSchema.parse({
+        kind: "test-results",
+        runId: run.runId,
+        iteration: iterationNumber,
+        tddVerified,
+        total: greenResult.total,
+        passed: greenResult.passed,
+        failed: greenResult.failed,
+        cases: [...redCases, ...greenCases],
+        provenance: "real",
+        executed: true,
+        runnerKind: runner.kind,
+        durationMs: redResult.durationMs + greenResult.durationMs,
+        output: combinedOutputText(redResult, greenResult),
+        ...(!redObserved
+          ? { note: "First execution was already green; RED-before-GREEN was not observed." }
+          : {}),
+      });
+      fs.writeFileSync(testArtifactTarget, JSON.stringify(artifact, null, 2) + "\n", "utf8");
+      deps.onArtifact?.(testArtifactRel);
+    } else if (!fs.existsSync(testArtifactTarget) && missingKindsNow(runDir, run.runId, ["test-results"]).length > 0) {
+      const reason =
+        greenResult?.error ??
+        redResult?.error ??
+        "Test execution was unavailable; no real tests were executed.";
+      const unavailableArtifact = TestResultsArtifactSchema.parse({
+        kind: "test-results",
+        runId: run.runId,
+        iteration: iterationNumber,
+        tddVerified: false,
+        total: 0,
+        passed: 0,
+        failed: 0,
+        cases: [],
+        provenance: "execution unavailable",
+        executed: false,
+        runnerKind: runner.kind,
+        note: reason,
+      });
+      fs.writeFileSync(testArtifactTarget, JSON.stringify(unavailableArtifact, null, 2) + "\n", "utf8");
+      deps.onSynthesis?.(testArtifactRel, "test-results");
+    }
+
+    // Security review from real execution/workspace signals + any model findings.
+    const currentManifest = collectArtifacts(runDir, run.runId);
+    const existingSecurity = securityOf(currentManifest);
+    const output = combinedOutputText(redResult, greenResult);
+    if (!existingSecurity || output) {
+      const secArtifact = SecurityFindingsArtifactSchema.parse(
+        buildSecurityArtifact({
+          runId: run.runId,
+          runDir,
+          testOutput: output || undefined,
+          existing: existingSecurity,
+        }),
+      );
+      const secRel = `artifacts/security-findings-${iterationNumber}.json`;
+      fs.writeFileSync(path.join(runDir, secRel), JSON.stringify(secArtifact, null, 2) + "\n", "utf8");
+      if (existingSecurity) deps.onArtifact?.(secRel);
+      else deps.onSynthesis?.(secRel, "security-findings");
+    }
   }
 
   const writtenThisPhase: string[] = [];
@@ -282,9 +505,10 @@ export async function executePhase(options: {
     }
     const baseline = synthesizeArtifact(run, required);
     if (!baseline) continue;
+    const validated = ArtifactSchema.parse(baseline);
     const target = path.join(runDir, relArtifactName(required));
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, JSON.stringify(baseline, null, 2) + "\n", "utf8");
+    fs.writeFileSync(target, JSON.stringify(validated, null, 2) + "\n", "utf8");
     deps.onSynthesis?.(relArtifactName(required), required);
     writtenThisPhase.push(relArtifactName(required));
   }

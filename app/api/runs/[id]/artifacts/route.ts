@@ -1,12 +1,16 @@
 import { handle, json } from "../../../../../lib/server/http";
+import { guardViewer } from "../../../../../lib/server/guard";
 import { getRunArtifacts } from "../../../../../lib/server/agents/service";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /** Persisted artifacts + the rendered playbook/Gherkin/spec for one run. */
-export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
+export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   return handle(async () => {
+    const auth = guardViewer(request);
+    if (!auth.ok) return auth.response;
+
     const { id } = await context.params;
     if (!id || id.includes("..") || id.includes("/") || id.includes("\\")) {
       return json({ ok: false, error: "invalid run id" }, 400);

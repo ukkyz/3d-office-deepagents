@@ -59,6 +59,7 @@ function rowFor(scope: BindingScope, ref: string, binding: Binding, now: Date): 
     responsesApi: binding.responsesApi ?? null,
     temperature: binding.temperature ?? null,
     maxTokens: binding.maxTokens ?? null,
+    fallback: binding.fallback ?? null,
     updatedAt: now,
   };
 }
@@ -84,7 +85,8 @@ function sameBinding(a: BindingRow, b: BindingRow): boolean {
     JSON.stringify(a.headers ?? null) === JSON.stringify(b.headers ?? null) &&
     (a.responsesApi ?? null) === (b.responsesApi ?? null) &&
     (a.temperature ?? null) === (b.temperature ?? null) &&
-    (a.maxTokens ?? null) === (b.maxTokens ?? null)
+    (a.maxTokens ?? null) === (b.maxTokens ?? null) &&
+    JSON.stringify(a.fallback ?? null) === JSON.stringify(b.fallback ?? null)
   );
 }
 
@@ -99,6 +101,7 @@ export async function readBindings(db: Db): Promise<AgentConfig> {
     if (row.responsesApi !== null) binding.responsesApi = row.responsesApi;
     if (row.temperature !== null) binding.temperature = row.temperature;
     if (row.maxTokens !== null) binding.maxTokens = row.maxTokens;
+    if (row.fallback !== null) binding.fallback = row.fallback as Binding["fallback"];
     if (row.scope === "default") config.default = binding;
     else if (row.scope === "tier") (config.tiers ??= {})[row.ref as "0" | "1" | "2"] = binding;
     else (config.agents ??= {})[row.ref] = binding;
@@ -147,6 +150,7 @@ export async function replaceBindings(db: Db, config: AgentConfig, options: Repl
             responsesApi: row.responsesApi,
             temperature: row.temperature,
             maxTokens: row.maxTokens,
+            fallback: row.fallback,
             updatedAt: now,
           },
         });

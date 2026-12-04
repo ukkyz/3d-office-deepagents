@@ -3,9 +3,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import { RunManager, runsRoot } from "./runs";
+import { cancelRun } from "./runner";
 import { collectArtifacts, type ArtifactManifest } from "./artifacts";
 import { buildPlaybook, persistPlaybook, type PlaybookFiles } from "./playbook";
-import type { GateState, RunMetadata } from "./schemas";
+import type { GateState, RunMetadata, TestRunRecord } from "./schemas";
+import { securityGateBlockers, testEvidenceWarnings } from "./security";
+import {
+  getTestRun,
+  listTestRuns,
+  startRunTests,
+  type TestRunner,
+} from "./test-runner";
 
 export type RunListEntry = {
   runId: string;
@@ -30,6 +38,11 @@ export type RunDetailView = {
   artifacts: { path: string; kind: string | null; valid: boolean; bytes: number; error?: string }[];
   trace: { event?: string; ts?: string; [key: string]: unknown }[];
   awaitingGateId: string | null;
+  gateDiagnostics: {
+    blockers: string[];
+    warnings: string[];
+  };
+  testRuns: TestRunRecord[];
 };
 
 export function runStore(root?: string): RunManager {
@@ -81,6 +94,9 @@ export function getRunDetail(runId: string, root?: string): RunDetailView | null
   const dir = manager.runDir(runId);
   const manifest = collectArtifacts(dir, runId);
   const awaiting = run.gates.find((g) => g.status === "awaiting_approval") ?? null;
+  const awaitingGateId = run.currentGateId ?? awaiting?.id ?? null;
+  const gateChecksRelevant =
+    awaitingGateId === null || awaitingGateId.startsWith("G3.") || awaitingGateId === "G4";
   return {
     run,
     manifest,
@@ -92,8 +108,68 @@ export function getRunDetail(runId: string, root?: string): RunDetailView | null
       ...(f.error ? { error: f.error } : {}),
     })),
     trace: manager.readTrace(runId, 200),
-    awaitingGateId: run.currentGateId ?? awaiting?.id ?? null,
+    awaitingGateId,
+    gateDiagnostics: {
+      blockers: gateChecksRelevant ? securityGateBlockers(manifest) : [],
+      warnings: testEvidenceWarnings(manifest),
+    },
+    testRuns: listTestRuns(runId, root),
   };
+}
+
+export function startRunTestsService(input: {
+  runId: string;
+  specPath?: string;
+  grep?: string;
+  targetUrl?: string;
+  phase?: "RED" | "GREEN";
+  triggeredBy?: string;
+  root?: string;
+  runner?: TestRunner;
+}): { testRunId: string; record: TestRunRecord; done: Promise<TestRunRecord> } | null {
+  const manager = runStore(input.root);
+  const run = manager.tryLoadRun(input.runId);
+  if (!run) return null;
+  return startRunTests({
+    runId: input.runId,
+    specPath: input.specPath,
+    grep: input.grep,
+    targetUrl: input.targetUrl,
+    phase: input.phase,
+    triggeredBy: input.triggeredBy,
+    runsRoot: input.root ?? runsRoot(),
+    runner: input.runner,
+  });
+}
+
+export function listRunTestsService(runId: string, root?: string): TestRunRecord[] | null {
+  const manager = runStore(root);
+  const run = manager.tryLoadRun(runId);
+  if (!run) return null;
+  return listTestRuns(runId, root);
+}
+
+export function getRunTestService(runId: string, testRunId: string, root?: string): TestRunRecord | null {
+  const manager = runStore(root);
+  const run = manager.tryLoadRun(runId);
+  if (!run) return null;
+  return getTestRun(runId, testRunId, root);
+}
+
+export function cancelRunService(input: {
+  runId: string;
+  actor?: string;
+  reason?: string;
+  root?: string;
+}): { run: RunMetadata; alreadyTerminal: boolean } | null {
+  const manager = runStore(input.root);
+  if (!manager.exists(input.runId)) return null;
+  return cancelRun({
+    runId: input.runId,
+    actor: input.actor,
+    reason: input.reason,
+    runsRoot: input.root,
+  });
 }
 
 export type ArtifactListView = {

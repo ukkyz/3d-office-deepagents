@@ -10,7 +10,7 @@ export const CONFIG_FILE = "agents.json";
 export const EXAMPLE_FILE = "agents.example.json";
 export const TIER_KEYS = ["0", "1", "2"] as const;
 
-export const bindingSchema = z
+const baseBindingSchema = z
   .object({
     provider: z.enum(PROVIDER_IDS as [ProviderId, ...ProviderId[]]),
     model: z.string().trim().min(1).max(200),
@@ -30,6 +30,14 @@ export const bindingSchema = z
       ctx.addIssue({ code: "custom", path: ["baseUrl"], message: `provider "${b.provider}" needs a baseUrl` });
     }
   });
+
+export type FallbackBinding = z.infer<typeof baseBindingSchema>;
+
+export const bindingSchema = baseBindingSchema
+  .extend({
+    fallback: baseBindingSchema.optional(),
+  })
+  .strict();
 
 export const configSchema = z
   .object({

@@ -70,6 +70,7 @@ export const TestCaseResultSchema = z.object({
   criterionId: z.string().min(1),
   phase: z.enum(["RED", "GREEN"]),
   passed: z.boolean(),
+  durationMs: z.number().nonnegative().optional(),
   message: z.string().optional(),
 });
 
@@ -82,6 +83,12 @@ export const TestResultsArtifactSchema = z.object({
   passed: z.number().int().min(0),
   failed: z.number().int().min(0),
   cases: z.array(TestCaseResultSchema).default([]),
+  provenance: z.string().optional(),
+  executed: z.boolean().optional(),
+  runnerKind: z.enum(["local", "docker"]).optional(),
+  durationMs: z.number().nonnegative().optional(),
+  note: z.string().optional(),
+  output: z.string().optional(),
 });
 
 export const SecurityFindingSchema = z.object({
@@ -91,14 +98,31 @@ export const SecurityFindingSchema = z.object({
   description: z.string().min(1),
   mitigation: z.string().min(1),
   resolved: z.boolean().default(false),
+  origin: z.enum(["signal", "model", "baseline"]).optional(),
 });
 
-export const SecurityFindingsArtifactSchema = z.object({
-  kind: z.literal("security-findings"),
-  runId: z.string().min(1),
-  approved: z.boolean(),
-  findings: z.array(SecurityFindingSchema).default([]),
-});
+export const SecurityFindingsArtifactSchema = z
+  .object({
+    kind: z.literal("security-findings"),
+    runId: z.string().min(1),
+    approved: z.boolean(),
+    findings: z.array(SecurityFindingSchema).default([]),
+    provenance: z.string().optional(),
+    origin: z.enum(["signals", "model", "baseline"]).optional(),
+    note: z.string().optional(),
+  })
+  .superRefine((artifact, ctx) => {
+    const blocking = artifact.findings.filter(
+      (f) => (f.severity === "critical" || f.severity === "high") && !f.resolved,
+    );
+    if (artifact.approved && blocking.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["approved"],
+        message: `Cannot approve security-findings with ${blocking.length} unresolved critical/high finding(s): ${blocking.map((b) => b.id).join(", ")}`,
+      });
+    }
+  });
 
 export const PhaseOutputSchema = z.object({
   kind: z.literal("phase-output"),
@@ -223,6 +247,65 @@ export const RunCheckpointSchema = z.object({
 });
 export type RunCheckpoint = z.infer<typeof RunCheckpointSchema>;
 
+/* ------------------------------------------------------------------ */
+/* Phase 6 + Phase 7: test execution, budgets, usage & cancellation    */
+/* ------------------------------------------------------------------ */
+
+export const RunBudgetSchema = z.object({
+  maxModelCalls: z.number().int().min(1).default(100),
+  maxToolCalls: z.number().int().min(1).default(200),
+  maxWallClockMs: z.number().int().min(100).default(900_000),
+  maxTokens: z.number().int().min(1).default(1_000_000),
+  maxCostUsd: z.number().nonnegative().default(10),
+});
+export type RunBudget = z.infer<typeof RunBudgetSchema>;
+
+export const RunUsageSchema = z.object({
+  modelCalls: z.number().int().nonnegative().default(0),
+  toolCalls: z.number().int().nonnegative().default(0),
+  promptTokens: z.number().int().nonnegative().default(0),
+  completionTokens: z.number().int().nonnegative().default(0),
+  tokens: z.number().int().nonnegative().default(0),
+  estimatedCostUsd: z.number().nonnegative().default(0),
+  elapsedMs: z.number().nonnegative().default(0),
+});
+export type RunUsage = z.infer<typeof RunUsageSchema>;
+
+export const TestRunCaseSchema = z.object({
+  testId: z.string().min(1),
+  criterionId: z.string().min(1),
+  title: z.string().default(""),
+  phase: z.enum(["RED", "GREEN"]).default("GREEN"),
+  passed: z.boolean(),
+  durationMs: z.number().nonnegative().default(0),
+  message: z.string().optional(),
+});
+export type TestRunCase = z.infer<typeof TestRunCaseSchema>;
+
+export const TestRunRecordSchema = z.object({
+  testRunId: z.string().min(1),
+  runId: z.string().min(1),
+  kind: z.enum(["local", "docker"]),
+  status: z.enum(["running", "passed", "failed", "unavailable", "timed_out", "cancelled", "error"]),
+  executed: z.boolean().default(false),
+  targetUrl: z.string().min(1),
+  specPath: z.string().min(1),
+  grep: z.string().optional(),
+  phase: z.enum(["RED", "GREEN"]).optional(),
+  startedAt: z.string().min(1),
+  finishedAt: z.string().nullable().default(null),
+  durationMs: z.number().nonnegative().default(0),
+  total: z.number().int().min(0).default(0),
+  passed: z.number().int().min(0).default(0),
+  failed: z.number().int().min(0).default(0),
+  cases: z.array(TestRunCaseSchema).default([]),
+  stdout: z.string().default(""),
+  stderr: z.string().default(""),
+  error: z.string().optional(),
+  triggeredBy: z.string().default("operator"),
+});
+export type TestRunRecord = z.infer<typeof TestRunRecordSchema>;
+
 export const RunMetadataSchema = z.object({
   runId: z.string().min(1),
   title: z.string().min(1),
@@ -248,6 +331,10 @@ export const RunMetadataSchema = z.object({
   /** How many times one gate may be rejected before the run fails. */
   maxGateAttempts: z.number().int().min(1).default(3),
   checkpoints: z.array(RunCheckpointSchema).default([]),
+  budget: RunBudgetSchema.optional(),
+  usage: RunUsageSchema.optional(),
+  cancelledAt: z.string().nullable().optional(),
+  cancelledBy: z.string().nullable().optional(),
 });
 
 export type RunMetadata = z.infer<typeof RunMetadataSchema>;
@@ -273,6 +360,25 @@ export const StartRunRequestSchema = z
     iterations: z.number().int().min(1).max(10).optional(),
     autoApprove: z.boolean().optional(),
     dryRun: z.boolean().optional(),
+    targetUrl: z.string().url().optional(),
+    budget: RunBudgetSchema.partial().optional(),
   })
   .strict();
 export type StartRunRequest = z.infer<typeof StartRunRequestSchema>;
+
+export const StartTestRunRequestSchema = z
+  .object({
+    targetUrl: z.string().url().optional(),
+    specPath: z.string().min(1).max(300).optional(),
+    grep: z.string().max(200).optional(),
+    phase: z.enum(["RED", "GREEN"]).optional(),
+  })
+  .strict();
+export type StartTestRunRequest = z.infer<typeof StartTestRunRequestSchema>;
+
+export const CancelRunRequestSchema = z
+  .object({
+    reason: z.string().max(1000).optional(),
+  })
+  .strict();
+export type CancelRunRequest = z.infer<typeof CancelRunRequestSchema>;

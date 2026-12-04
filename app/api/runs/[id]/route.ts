@@ -1,11 +1,15 @@
 import { handle, json } from "../../../../lib/server/http";
+import { guardViewer } from "../../../../lib/server/guard";
 import { getRunDetail } from "../../../../lib/server/agents/service";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
+export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   return handle(async () => {
+    const auth = guardViewer(request);
+    if (!auth.ok) return auth.response;
+
     const { id } = await context.params;
     // Route handlers must not echo arbitrary paths back.
     if (!id || id.includes("..") || id.includes("/") || id.includes("\\")) {
@@ -20,6 +24,8 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
       artifacts: detail.artifacts,
       trace: detail.trace,
       awaitingGateId: detail.awaitingGateId,
+      gateDiagnostics: detail.gateDiagnostics,
+      testRuns: detail.testRuns,
     });
   });
 }

@@ -1,0 +1,1 @@
+ALTER TABLE `bindings` ADD `fallback` text;

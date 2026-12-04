@@ -1,0 +1,51 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: file:/app/data/office.db
+      DEEPAGENTS_RUNS_DIR: /app/runs
+      DEEPAGENTS_CONFIG_DIR: /app/config
+      DRIZZLE_MIGRATIONS_DIR: /app/lib/server/db/migrations
+      # Auth & RBAC (set password hash via scrypt$<salt>$<hash>)
+      DEEPAGENTS_ADMIN_USER: ${DEEPAGENTS_ADMIN_USER:-admin}
+      DEEPAGENTS_ADMIN_PASSWORD_HASH: ${DEEPAGENTS_ADMIN_PASSWORD_HASH:-}
+      DEEPAGENTS_VIEWER_USER: ${DEEPAGENTS_VIEWER_USER:-}
+      DEEPAGENTS_VIEWER_PASSWORD_HASH: ${DEEPAGENTS_VIEWER_PASSWORD_HASH:-}
+      DEEPAGENTS_SESSION_SECRET: ${DEEPAGENTS_SESSION_SECRET:-}
+      # Provider API keys (read from host env; never committed)
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      # Phase 6 test execution (disabled by default)
+      DEEPAGENTS_TEST_EXECUTION: ${DEEPAGENTS_TEST_EXECUTION:-off}
+      DEEPAGENTS_TEST_ALLOWED_URLS: ${DEEPAGENTS_TEST_ALLOWED_URLS:-http://127.0.0.1:3000,http://localhost:3000}
+      # Phase 7 observability (off by default)
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-3d-office-deepagents}
+    volumes:
+      - office_runs:/app/runs
+      - office_data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  office_runs:
+  office_data:
