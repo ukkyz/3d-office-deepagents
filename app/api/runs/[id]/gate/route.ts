@@ -2,7 +2,7 @@ import { handle, json } from "../../../../../lib/server/http";
 import { guardOperator } from "../../../../../lib/server/guard";
 import { GateDecisionRequestSchema } from "../../../../../lib/server/agents/schemas";
 import { RunManager, runsRoot } from "../../../../../lib/server/agents/runs";
-import { resumeRun } from "../../../../../lib/server/agents/runner";
+import { resumeRun, resumeRunBackground } from "../../../../../lib/server/agents/runner";
 import { getRunDetail } from "../../../../../lib/server/agents/service";
 
 export const runtime = "nodejs";
@@ -46,6 +46,17 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     }
 
     try {
+      if (parsed.data.async) {
+        const started = await resumeRunBackground({
+          runId: id,
+          gateId,
+          decision: parsed.data.decision,
+          reviewer: auth.session.user,
+          note: parsed.data.note,
+        });
+        return json({ ok: true, accepted: true, run: started.run }, 202);
+      }
+
       const result = await resumeRun({
         runId: id,
         gateId,

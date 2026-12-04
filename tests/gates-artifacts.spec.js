@@ -598,6 +598,7 @@ test.describe('runs API', () => {
         DEEPAGENTS_CONFIG_DIR: cliConfigDir,
         DATABASE_URL: `file:${path.join(TMP, 'cli.db')}`,
         OPENAI_API_KEY: 'sk-cli-mock-key-1234',
+        DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS: 'true',
       }),
     );
     await new Promise((resolve) => mockServer.close(resolve));

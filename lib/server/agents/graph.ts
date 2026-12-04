@@ -2,20 +2,24 @@ import path from "node:path";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import {
   createDeepAgent,
+  createSubAgentMiddleware,
   FilesystemBackend,
   type CompiledSubAgent,
-  type SubAgent,
+  type FilesystemPermission,
 } from "deepagents";
+import { createMiddleware } from "langchain";
 import { authSecrets } from "../auth";
 import { loadConfig, type AgentConfig } from "../config/store";
+import { getProviderAdapter } from "../llm/adapters";
 import { buildModel } from "../llm/factory";
-import { defaultKeyEnv, resolveBinding, type Env, type ResolvedBinding } from "../llm/registry";
+import { resolveBinding, type Env, type ResolvedBinding } from "../llm/registry";
 import {
   ResilientChatModel,
   type CircuitBreakerRegistry,
   type FallbackSwitchEvent,
   type RunnableTarget,
 } from "../llm/resilience";
+import { parseEndpointPolicy } from "../llm/url-policy";
 import { observabilitySecrets } from "../observability";
 import { AGENT_BY_ID, AGENTS, TIERS, directReports, type OfficeAgent } from "../org";
 import { redactSecrets } from "../redact";
@@ -42,10 +46,79 @@ export type AgentNodeSummary = {
     provider: string;
     model: string;
     source: string;
-    apiKeyEnv: string;
+    authMode: string;
+    apiKeyEnv: string | null;
     configured: boolean;
   } | null;
 };
+
+/**
+ * First-match-wins filesystem permission rules per office role/tier.
+ * - Control/log files (/trace.jsonl, /events.jsonl) are denied for both read and write.
+ * - /run.json and /artifacts/** deny raw write_file/edit_file/delete so gate state cannot
+ *   be forged and SDLC artifacts must pass through the schema-validating write_run_artifact tool.
+ * - Write paths are least-privilege allowlisted by zone/tier, followed by write default-deny.
+ */
+export function permissionsForOfficeAgent(agent: OfficeAgent): FilesystemPermission[] {
+  const writeAllowPaths: string[] = (() => {
+    if (agent.tier === 0) {
+      return ["/notes/**"];
+    }
+    if (agent.id === "pandu") {
+      return ["/playbook/**", "/docs/**", "/notes/**"];
+    }
+    switch (agent.zone) {
+      case "sec":
+        return ["/security/**", "/notes/**"];
+      case "qa":
+        return ["/playbook/**", "/tests/**", "/notes/**"];
+      case "arch":
+      case "product":
+        return ["/docs/**", "/specs/**", "/notes/**"];
+      case "eng":
+      case "ops":
+      default:
+        return [
+          "/workspace/**",
+          "/src/**",
+          "/app/**",
+          "/lib/**",
+          "/config/**",
+          "/deploy/**",
+          "/docs/**",
+          "/notes/**",
+        ];
+    }
+  })();
+
+  return [
+    {
+      operations: ["read", "write"],
+      paths: ["/trace.jsonl", "/events.jsonl"],
+      mode: "deny",
+    },
+    {
+      operations: ["write"],
+      paths: ["/run.json", "/artifacts", "/artifacts/**"],
+      mode: "deny",
+    },
+    {
+      operations: ["write"],
+      paths: writeAllowPaths,
+      mode: "allow",
+    },
+    {
+      operations: ["write"],
+      paths: ["/**"],
+      mode: "deny",
+    },
+    {
+      operations: ["read"],
+      paths: ["/**"],
+      mode: "allow",
+    },
+  ];
+}
 
 export function buildSystemPrompt(agent: OfficeAgent): string {
   const boss = agent.boss ? AGENT_BY_ID[agent.boss] : null;
@@ -55,9 +128,9 @@ export function buildSystemPrompt(agent: OfficeAgent): string {
     `Duty: ${agent.duty}`,
     boss ? `You report to ${boss.name} (${boss.role}).` : "You are the root orchestrator; you report to no one.",
     reports.length
-      ? `Direct reports: ${reports.map((r) => `${r.name} (${r.role}, id: ${r.id})`).join(", ")}.`
-      : "You have no direct reports.",
-    "Follow the SDLC contract: plan with write_todos, delegate with task, write tests before code, and respect gates.",
+      ? `Direct reports: ${reports.map((r) => `${r.name} (${r.role}, id: ${r.id})`).join(", ")}. You may ONLY delegate via task to these direct reports.`
+      : "You have no direct reports; complete assigned work directly using your tools.",
+    "Follow the SDLC contract: plan with write_todos, write tests before code, and respect gates.",
     "Write validated structured artifacts using write_run_artifact into the active run workspace.",
   ].join("\n");
 }
@@ -70,22 +143,40 @@ export async function defaultModelResolver(
   if (!resolved) {
     throw new Error(`No model binding resolved for agent "${agent.id}" (${agent.name})`);
   }
-  const apiKey = env[resolved.apiKeyEnv];
-  return buildModel(resolved.binding, { apiKey });
+  return buildModel(resolved.binding, { env });
 }
 
 export function collectSecrets(config: AgentConfig, env: Env): string[] {
   const secrets = new Set<string>([...observabilitySecrets(env), ...authSecrets(env)]);
+  const policy = parseEndpointPolicy(env);
+
+  for (const [k, v] of Object.entries(env)) {
+    if (v && v.trim().length >= 4 && /(KEY|SECRET|TOKEN|HASH|PASSWORD)/i.test(k)) {
+      secrets.add(v.trim());
+    }
+  }
+
   for (const agent of AGENTS) {
     const resolved = resolveBinding(agent, config, env);
-    if (resolved) {
-      const val = env[resolved.apiKeyEnv];
-      if (val) secrets.add(val);
-      if (resolved.binding.fallback) {
-        const fbEnv = resolved.binding.fallback.apiKeyEnv ?? defaultKeyEnv(resolved.binding.fallback.provider);
-        const fbVal = env[fbEnv];
-        if (fbVal) secrets.add(fbVal);
-      }
+    if (!resolved) continue;
+
+    const adapter = getProviderAdapter(resolved.binding.provider);
+    const creds = adapter.resolveCredentials(
+      adapter.applyServerDefaults(resolved.binding),
+      env,
+      policy,
+    );
+    for (const s of creds.secretMaterial) secrets.add(s);
+
+    if (resolved.binding.fallback) {
+      const fb = resolved.binding.fallback;
+      const fbAdapter = getProviderAdapter(fb.provider);
+      const fbCreds = fbAdapter.resolveCredentials(
+        fbAdapter.applyServerDefaults(fb),
+        env,
+        policy,
+      );
+      for (const s of fbCreds.secretMaterial) secrets.add(s);
     }
   }
   return [...secrets];
@@ -112,6 +203,7 @@ export async function inspectAgentGraph(options?: {
             provider: resolved.binding.provider,
             model: resolved.binding.model,
             source: resolved.source,
+            authMode: resolved.authMode,
             apiKeyEnv: resolved.apiKeyEnv,
             configured: resolved.configured,
           }
@@ -151,7 +243,9 @@ export async function createOfficeAgentGraph(options: {
   const resolveModel = options.modelResolver ?? defaultModelResolver;
   const secrets = collectSecrets(config, env);
   const runId = options.runId ?? path.basename(path.resolve(options.runDir));
+  const policy = parseEndpointPolicy(env);
 
+  // Non-sandbox FilesystemBackend rooted at runDir with virtualMode: true (no shell execution tool).
   const backend = new FilesystemBackend({
     rootDir: options.runDir,
     virtualMode: true,
@@ -179,23 +273,32 @@ export async function createOfficeAgentGraph(options: {
 
       if (binding?.binding.fallback) {
         const fb = binding.binding.fallback;
-        const fbEnv = fb.apiKeyEnv ?? defaultKeyEnv(fb.provider);
+        const fbAdapter = getProviderAdapter(fb.provider);
+        const fbCreds = fbAdapter.resolveCredentials(fbAdapter.applyServerDefaults(fb), env, policy);
+        const fbEndpoint = fbAdapter.mapEndpoint(fb, env);
         const fbResolved: ResolvedBinding = {
           agentId: agent.id,
           binding: fb,
           source: binding.source,
-          apiKeyEnv: fbEnv,
-          configured: Boolean((env[fbEnv] ?? "").trim()),
+          authMode: fbCreds.authMode,
+          apiKeyEnv: fbCreds.apiKeyEnv,
+          credentialSource: fbCreds.credentialSource,
+          configured: fbCreds.configured,
+          configurationNote: fbCreds.configurationNote,
+          ...(fbCreds.keyHint ? { keyHint: fbCreds.keyHint } : {}),
         };
         fallback = await resolveModel(agent, fbResolved, env);
         fallbackLabel = `${fb.provider}/${fb.model}`;
         fallbackProvider = fb.provider;
-        fallbackKey = `${fb.provider}:${fb.baseUrl ?? "default"}`;
+        fallbackKey = `${fb.provider}:${fbEndpoint.effectiveUrl ?? "default"}`;
       }
 
       const primaryProvider = binding?.binding.provider ?? "custom";
       const primaryLabel = binding ? `${binding.binding.provider}/${binding.binding.model}` : `model/${agent.id}`;
-      const primaryKey = `${primaryProvider}:${binding?.binding.baseUrl ?? "default"}`;
+      const primaryEndpoint = binding
+        ? getProviderAdapter(binding.binding.provider).mapEndpoint(binding.binding, env).effectiveUrl
+        : undefined;
+      const primaryKey = `${primaryProvider}:${primaryEndpoint ?? "default"}`;
 
       resolvedModels.set(
         agent.id,
@@ -226,44 +329,60 @@ export async function createOfficeAgentGraph(options: {
     throw new Error("No root orchestrator (tier 0, boss null) found in org.js");
   }
 
-  const buildSpecialistSubAgent = (agent: OfficeAgent): SubAgent => ({
-    name: agent.id,
-    description: `${agent.name} — ${agent.role}. ${agent.duty}`,
-    systemPrompt: buildSystemPrompt(agent),
-    model: resolvedModels.get(agent.id)!,
-    tools: toolsForOfficeAgent(agent.id, artifactTools, runTestsTool),
-  });
+  // Leaf agents replace built-in subAgentMiddleware with a no-op so neither `task`
+  // nor `general-purpose` exists on agents without direct reports.
+  const noSubAgentMiddleware = createMiddleware({ name: "subAgentMiddleware" });
 
-  const tier1Leads = directReports(rootAgent.id);
-  const tier1SubAgents: CompiledSubAgent[] = tier1Leads.map((lead) => {
-    const specialists = directReports(lead.id).map(buildSpecialistSubAgent);
-    const leadRunnable = createDeepAgent({
-      name: lead.id,
-      model: resolvedModels.get(lead.id)!,
-      systemPrompt: buildSystemPrompt(lead),
-      tools: toolsForOfficeAgent(lead.id, artifactTools, runTestsTool),
+  const agentRunnables = new Map<string, ReturnType<typeof createDeepAgent>>();
+
+  const compileAgentNode = (
+    agent: OfficeAgent,
+    extra: { responseFormat?: unknown } = {},
+  ): ReturnType<typeof createDeepAgent> => {
+    const reports = directReports(agent.id);
+    const compiledReports: CompiledSubAgent[] = reports.map((child) => ({
+      name: child.id,
+      description: `${child.name} — ${child.role}. ${child.duty}`,
+      runnable: compileAgentNode(child),
+    }));
+
+    const agentModel = resolvedModels.get(agent.id)!;
+    const agentTools = toolsForOfficeAgent(agent.id, artifactTools, runTestsTool);
+    const agentPrompt = buildSystemPrompt(agent);
+
+    const delegationMiddleware =
+      compiledReports.length > 0
+        ? createSubAgentMiddleware({
+            defaultModel: agentModel,
+            defaultTools: agentTools,
+            subagents: compiledReports,
+            generalPurposeAgent: false,
+            parentSystemPrompt: agentPrompt,
+          })
+        : noSubAgentMiddleware;
+
+    const compiled = createDeepAgent({
+      name: agent.id,
+      model: agentModel,
+      systemPrompt: agentPrompt,
+      tools: agentTools,
       backend,
-      subagents: specialists,
+      permissions: permissionsForOfficeAgent(agent),
+      // Replaces DeepAgents' default subAgentMiddleware by matching name="subAgentMiddleware"
+      // without duplicating SummarizationMiddleware or FilesystemMiddleware.
+      middleware: [delegationMiddleware],
+      ...(extra.responseFormat ? { responseFormat: extra.responseFormat as never } : {}),
     });
-    return {
-      name: lead.id,
-      description: `${lead.name} — ${lead.role}. ${lead.duty}`,
-      runnable: leadRunnable,
-    };
-  });
 
-  const aria = createDeepAgent({
-    name: rootAgent.id,
-    model: resolvedModels.get(rootAgent.id)!,
-    systemPrompt: buildSystemPrompt(rootAgent),
-    tools: toolsForOfficeAgent(rootAgent.id, artifactTools, runTestsTool),
-    backend,
-    subagents: tier1SubAgents,
-    responseFormat: PhaseOutputSchema as never,
-  });
+    agentRunnables.set(agent.id, compiled);
+    return compiled;
+  };
+
+  const aria = compileAgentNode(rootAgent, { responseFormat: PhaseOutputSchema });
 
   return {
     aria,
+    agentRunnables,
     rootAgent,
     secrets,
     agentCount: AGENTS.length,

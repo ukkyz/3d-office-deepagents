@@ -120,11 +120,20 @@ test.describe('secret redaction', () => {
 
 test.describe('catalog and schema validation', () => {
   test('the provider catalog is the single source of truth', () => {
-    expect(PROVIDER_IDS).toEqual(['openai', 'openai-compatible', 'anthropic', 'google', 'ollama', 'custom']);
+    expect(PROVIDER_IDS).toEqual([
+      'openai',
+      'openai-compatible',
+      'anthropic',
+      'google',
+      'ollama',
+      'custom',
+      'azure-openai',
+      'aws-bedrock',
+    ]);
     for (const p of PROVIDERS) {
       expect(p.label).toBeTruthy();
-      expect(['openai-compatible', 'init-chat-model']).toContain(p.adapter);
-      if (p.adapter === 'init-chat-model') expect(p.package).toMatch(/^@langchain\//);
+      expect(['openai-compatible', 'native-sdk']).toContain(p.adapter);
+      expect(p.package).toMatch(/^@langchain\//);
     }
     const compatible = PROVIDERS.filter((p) => p.adapter === 'openai-compatible').map((p) => p.id);
     expect(compatible).toEqual(['openai-compatible', 'custom']);
@@ -174,6 +183,8 @@ test.describe('capability probe', () => {
   };
 
   async function withMock(handler, run) {
+    const prevAllow = process.env.DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS;
+    process.env.DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS = 'true';
     const server = createServer((req, res) => {
       let raw = '';
       req.on('data', (c) => (raw += c));
@@ -184,6 +195,8 @@ test.describe('capability probe', () => {
     try {
       return await run(port);
     } finally {
+      if (prevAllow === undefined) delete process.env.DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS;
+      else process.env.DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS = prevAllow;
       await new Promise((resolve) => server.close(resolve));
     }
   }

@@ -349,6 +349,7 @@ export const GateDecisionRequestSchema = z
     decision: GateDecisionTypeSchema,
     note: z.string().max(4000).optional(),
     reviewer: z.string().min(1).max(120).optional(),
+    async: z.boolean().optional(),
   })
   .strict();
 export type GateDecisionRequest = z.infer<typeof GateDecisionRequestSchema>;
@@ -360,6 +361,7 @@ export const StartRunRequestSchema = z
     iterations: z.number().int().min(1).max(10).optional(),
     autoApprove: z.boolean().optional(),
     dryRun: z.boolean().optional(),
+    async: z.boolean().optional(),
     targetUrl: z.string().url().optional(),
     budget: RunBudgetSchema.partial().optional(),
   })

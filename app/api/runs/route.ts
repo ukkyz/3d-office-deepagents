@@ -1,7 +1,7 @@
 import { handle, json } from "../../../lib/server/http";
 import { guardOperator, guardViewer } from "../../../lib/server/guard";
 import { listRunEntries } from "../../../lib/server/agents/service";
-import { executeAgentRun } from "../../../lib/server/agents/runner";
+import { executeAgentRun, startAgentRunBackground } from "../../../lib/server/agents/runner";
 import { StartRunRequestSchema } from "../../../lib/server/agents/schemas";
 
 export const runtime = "nodejs";
@@ -27,9 +27,11 @@ export async function GET(request: Request) {
 }
 
 /**
- * Starts a real delivery run. The run of the request is awaited up to its first
- * gate; a long-running model therefore pauses at G1 instead of holding the HTTP
- * request for the whole delivery.
+ * Starts a real delivery run.
+ * - Default (`async` omitted/false): awaits up to the first gate (G1) and returns 200.
+ * - Live streaming (`async: true`): creates the run synchronously, kicks off execution in
+ *   the background, and returns 202 Accepted immediately so `/api/runs/:id/events` can stream
+ *   every phase and subagent event in real time.
  */
 export async function POST(request: Request) {
   return handle(async () => {
@@ -47,15 +49,34 @@ export async function POST(request: Request) {
         400,
       );
     }
+
+    const runArgs = {
+      title: parsed.data.title,
+      requestType: parsed.data.requestType,
+      iterations: parsed.data.iterations,
+      autoApprove: parsed.data.autoApprove,
+      dryRun: parsed.data.dryRun,
+      targetUrl: parsed.data.targetUrl,
+      budget: parsed.data.budget,
+    };
+
     try {
-      const result = await executeAgentRun({
-        title: parsed.data.title,
-        requestType: parsed.data.requestType,
-        iterations: parsed.data.iterations,
-        autoApprove: parsed.data.autoApprove,
-        dryRun: parsed.data.dryRun,
-        budget: parsed.data.budget,
-      });
+      if (parsed.data.async && !parsed.data.dryRun) {
+        const started = await startAgentRunBackground(runArgs);
+        return json(
+          {
+            ok: true,
+            accepted: true,
+            run: started.run,
+            dir: started.dir,
+            awaitingGate: null,
+            artifacts: [],
+          },
+          202,
+        );
+      }
+
+      const result = await executeAgentRun(runArgs);
       return json({
         ok: true,
         run: result.run,

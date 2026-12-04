@@ -26,32 +26,63 @@ Open:
 
 The Playwright config starts `npm start` and uses `CHROME_PATH`, a system Chrome/Chromium when present, or Playwright's Chromium. Install a browser with `npx playwright install chromium` if none is available.
 
-## AI providers (Phase 1)
+## AI providers & security policy (Phases 1 & 8)
 
-One provider binding per agent: provider, model, base URL, key environment variable and temperature. Open the **AI Providers** tab in the office's right panel. Resolution per agent: agent override → tier default → global default → `DEEPAGENTS_MODEL`. The header shows the storage target and each row shows its last probe.
+Each of the 20 office agents can independently select a model, provider, endpoint, credential reference, runtime options and fallback binding via the **AI Providers** tab (`lib/office/view/ai.js`) or `PUT /api/config`. Resolution order per agent remains:
 
-Keys never leave the server: copy `.env.example` to `.env`, export the variables it names, and the API only reports `configured` plus the last four characters of the key. `POST /api/config/test` runs a one-shot probe (completion + tool-calling round trip) for a binding and stores the result.
+`agent override → tier default → global default → DEEPAGENTS_MODEL`
+
+### Supported providers & adapters
+
+| Provider ID | Adapter / Package | Auth Modes | Notes |
+| --- | --- | --- | --- |
+| `openai` | Native `@langchain/openai` (`ChatOpenAI`) | `env` | Supports `responsesApi`, `maxTokens`, `temperature`, `baseUrl`, `headers`, `headerSecrets`. |
+| `openai-compatible` | `@langchain/openai` (`ChatOpenAI`) | `env`, `none` | Requires `baseUrl`. Includes tested presets: `openrouter`, `together`, `fireworks`, `groq`, `deepseek`, `cerebras`. |
+| `anthropic` | Native `@langchain/anthropic` (`ChatAnthropic`) | `env` | Native Claude Messages SDK (`ANTHROPIC_API_KEY`). |
+| `google` | Native `@langchain/google-genai` (`ChatGoogleGenerativeAI`) | `env` | Native Gemini SDK (`GOOGLE_API_KEY`); supports `apiVersion` and `baseUrl`. |
+| `ollama` | Native `@langchain/ollama` (`ChatOllama`) | `none`, `env` | Keyless local `http://localhost:11434` when `DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS=true`, or `env` bearer token for remote proxies. |
+| `custom` | `@langchain/openai` (`ChatOpenAI`) | `env`, `none` | Self-hosted or enterprise gateway speaking the **OpenAI Chat Completions (`/v1/chat/completions`) + tool-calling protocol**. Arbitrary non-OpenAI API schemas are not supported without a dedicated native adapter. |
+| `azure-openai` | Native `@langchain/openai` (`AzureChatOpenAI`) | `env` | Requires `azureDeployment`, `baseUrl` or `azureInstanceName`, and `apiVersion` (default `2024-10-21`). |
+| `aws-bedrock` | Native `@langchain/aws` (`ChatBedrockConverse`) | `aws-chain`, `env` | Requires `awsRegion` (or `AWS_REGION`/`AWS_DEFAULT_REGION`) and resolves credentials via the standard AWS SDK credential chain (`AWS_ACCESS_KEY_ID`+`AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, IRSA/ECS task roles) or `AWS_BEARER_TOKEN_BEDROCK`. |
+
+### Credentials, secret headers & outbound SSRF policy
+
+- **Server-side credentials only**: Bindings store variable names (`apiKeyEnv`, `headerSecrets`) or `authMode` (`env`, `none`, `aws-chain`), never raw secrets. In-process model clients are cached using an HMAC-SHA256 digest over full resolved secret material so keys with matching length and suffix never collide.
+- **Header audit & legacy migration**: Literal `headers` may hold non-secret metadata only (e.g. `{"X-Client-App": "office"}`). Submitting secret-bearing header names (`Authorization`, `x-api-key`, `api-key`, `Cookie`, etc.) or token-shaped values in `headers` is rejected with `400`; reference an env var in `headerSecrets` instead (e.g. `{"X-Gateway-Token": "CORP_GW_TOKEN"}`). Pre-Phase-8 SQLite rows containing literal `${ENV_VAR}` placeholders in `headers` are migrated to `headerSecrets` on load, and literal secrets in `headers` are stripped with a warning.
+- **Outbound URL & SSRF policy (`lib/server/llm/url-policy.ts`)**:
+  - Cloud metadata endpoints (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, IPv4-mapped metadata, `metadata.google.internal`) and link-local ranges are **permanently blocked**.
+  - Remote model endpoints must use `https://` (`TLS_REQUIRED`), enforce per-request timeouts (`DEEPAGENTS_ENDPOINT_TIMEOUT_MS`, default `120000`) and streaming response byte caps (`DEEPAGENTS_MAX_RESPONSE_BYTES`, default `10485760`), and validate DNS A/AAAA records plus manual HTTP redirects against DNS rebinding.
+  - Loopback (`127.0.0.1`, `::1`, `localhost`) and RFC1918/ULA private addresses are blocked by default; operators opt in explicitly via `DEEPAGENTS_ALLOW_LOCAL_ENDPOINTS=true`, `DEEPAGENTS_ALLOW_PRIVATE_ENDPOINTS=true`, or `DEEPAGENTS_ALLOWED_ENDPOINT_HOSTS`.
 
     GET    /api/health                  readiness probe (DB, run store, test runner, circuit breakers, LangSmith)
     POST   /api/auth/login              authenticate operator/viewer; sets httpOnly SameSite=Lax cookie
     POST   /api/auth/logout             clears session cookie
     GET    /api/auth/session            current signed-in session (or unauthenticated)
-    GET    /api/config                  providers, sanitized bindings, resolved agents, probes (public for 3D demo)
+    GET    /api/config                  providers, presets, endpointPolicy, sanitized bindings, statuses, probes (public for 3D demo)
     PUT    /api/config                  validate and persist bindings (operator)
-    GET    /api/config/export           same JSON shape as agents.json (viewer+)
-    GET    /api/config?format=json      alias for the export
+    GET    /api/config/export           sanitized export JSON shape (viewer+)
+    GET    /api/config?format=json      authenticated alias for export (viewer+)
     POST   /api/config/test             run and persist a capability probe (operator)
     GET    /api/agents                  resolved bindings and the org tree (viewer+)
     GET    /api/office                  saved 3D layout/roster, or defaults (public for 3D demo)
     PUT    /api/office                  validate and persist an edited layout/roster (operator)
     POST   /api/office/reset            restore the shipped layout/roster (operator)
-    GET    /api/context?agentId=…       context/request envelope for an agent (viewer+)
+    GET    /api/context?agent=…         context/request envelope for an agent (viewer+)
     GET    /api/workflow                delivery workflow and integration roadmap (public)
     GET    /api/traces?limit=…          recent AI calls with token usage (viewer+)
     GET    /api/traces/:id              one full trace (viewer+)
     DELETE /api/traces                  clear the trace history (operator)
 
-Phases 4–7 add the gate (human-in-the-loop), artifact/playbook, real test execution, and hardening runtimes. Phase 3 (live SSE streaming into the 3D office) is still on the roadmap in `docs/deepagents-integration-plan.md`; the scripted office engine is untouched and remains the offline demo.
+## Live 3D office streaming & SSE (Phase 9)
+
+- **Scripted mode stays default; Live AI is opt-in**: Opening `/` starts in deterministic **Simulated** mode (`Engine`). Once at least one agent binding is configured, operators can toggle **Live AI** in the left panel (`LiveDriver`, `lib/office/sim/live-driver.js`) to launch real DeepAgents runs (`POST /api/runs` with `async: true` → `202 Accepted`) and approve/reject War Room gates live in the 3D scene.
+- **DeepAgents subgraph streaming & normalization (`lib/server/agents/events.ts`)**: `phases.ts` streams `["updates", "messages", "custom"]` with `subgraphs: true` through `StreamChunkNormalizer`. Events use versioned envelope `version: "1.0"` (`runId`, monotonic `seq`, `ts`, `type`, `phaseId`, `agentId`, `parentAgentId`, `namespace`, redacted `payload`). `agentId` is populated **only** when determinable as a known `org.js` office agent; unknown subgraph/middleware namespaces emit `agentId: null` rather than inventing an identity. Prompts, file contents, raw tool arguments, and credentials are never emitted.
+- **Authenticated SSE endpoint (`GET /api/runs/:id/events`)**:
+  - Protected by `guardViewer` (`viewer` or `operator`).
+  - Retains a bounded per-run ring buffer (`DEEPAGENTS_SSE_RETENTION_EVENTS`, default `500`) mirrored to `runs/<runId>/events.jsonl`.
+  - Supports reconnect/replay via `Last-Event-ID` (or `?afterSeq=`). If the requested sequence predates the retention window, or if a slow client overflows its per-connection queue (`DEEPAGENTS_SSE_CLIENT_BUFFER`, default `128`), the server emits an explicit `stream.gap` event so `LiveDriver` resynchronizes run/gate state via `GET /api/runs/:id`.
+  - Cleans up subscriber queues and heartbeat timers (`DEEPAGENTS_SSE_HEARTBEAT_MS`, default `15000`) immediately on disconnect or terminal run events (`run.completed`, `run.failed`, `run.cancelled`).
+- **Recovery boundary (Phase 9 vs Phase 10)**: SSE event replay (`events.jsonl`) provides **UI stream continuity** across transient network disconnects—it is **not** durable in-flight inner-agent checkpointing (Phase 10). If the server process restarts mid-phase, runs still recover from the last completed phase/gate boundary recorded in `run.json`.
 
 ## Delivery runs, gates, tests and hardening (Phases 4–7)
 
@@ -60,6 +91,7 @@ A real run is one LangGraph state machine (`lib/server/agents/run-graph.ts`): ev
     runs/<runId>/
       run.json                  run status, gates, phases, checkpoints, budget, usage, cancellation
       trace.jsonl               append-only event log (key material redacted)
+      events.jsonl              bounded redacted SSE replay log (Phase 9 UI stream continuity)
       artifacts/*.json          validated SDLC artifacts (see CORE_ARTIFACT_KINDS in schemas.ts)
       tests/*.json              persisted test execution records (Phase 6)
       playbook/                 PLAYBOOK.md, *.feature, *.spec.js, playwright.config.js, bundle.zip
@@ -67,10 +99,11 @@ A real run is one LangGraph state machine (`lib/server/agents/run-graph.ts`): ev
 Gate ids mirror the delivery workflow: `G1` Requirements Review, `G2` Design Review, `G3.<n>` Iteration Exit, `G4` Go / No-Go. A rejection sends the phase back to rework while the review budget (`--max-gate-attempts`, default 3) lasts; exhausting it fails the run cleanly. Unresolved `critical` or `high` findings in `security-findings` block `G3.n` and `G4` approval (`409 SECURITY_BLOCKED`).
 
     GET    /api/runs                          list runs (viewer+)
-    POST   /api/runs                          start a delivery run (operator)
+    POST   /api/runs                          start a delivery run; pass {"async":true} for 202 + SSE streaming (operator)
     GET    /api/runs/:id                      run metadata, gates, diagnostics, testRuns, trace tail (viewer+)
-    POST   /api/runs/:id/gate                 approve/reject gate using authenticated reviewer identity (operator)
-    POST   /api/runs/:id/cancel               cancel active/paused run and kill active test processes (operator)
+    GET    /api/runs/:id/events               authenticated SSE stream with Last-Event-ID replay & stream.gap (viewer+)
+    POST   /api/runs/:id/gate                 approve/reject gate ({"async":true} returns 202 while resuming) (operator)
+    POST   /api/runs/:id/cancel               cancel active/paused run, emit run.cancelled, kill active tests (operator)
     POST   /api/runs/:id/tests                queue Playwright test execution (`202` with `testRunId`, `409` if in flight) (operator)
     GET    /api/runs/:id/tests                list test execution records for a run (viewer+)
     GET    /api/runs/:id/tests/:testRunId     inspect a single test execution record (viewer+)
@@ -114,7 +147,8 @@ Provider bindings, capability probes, the configuration audit trail, AI traces a
 
 - `DATABASE_URL` — `file:./data/office.db` by default; `data/` is git-ignored. Turso works through a `libsql://` URL plus `TURSO_AUTH_TOKEN`.
 - On first use of an empty `bindings` table, the app imports `config/agents.json` if it exists, otherwise `config/agents.example.json`, and records a `seed`/`import` audit row. It never writes the JSON file.
-- Only `apiKeyEnv` variable names are stored. `configured` and `keyHint` are computed from `process.env` at read time, so no key material reaches the database or any `/api/*` response.
+- Only non-secret references (`apiKeyEnv`, `headerSecrets`, `authMode`) are stored. `configured` and `keyHint` are computed from `process.env` and active endpoint policy at read time, so no key material reaches the database or any `/api/*` response.
+- **SQLite migration & rollback**: Phase 8 adds 9 nullable columns (`preset`, `auth_mode`, `header_secrets`, `azure_deployment`, `azure_instance_name`, `api_version`, `aws_region`, `aws_profile`, `aws_inference_profile`) to `bindings` (`lib/server/db/migrations/20261204063724_useful_hitman/migration.sql`). Before upgrading a production database, back up `data/office.db` (e.g. `cp data/office.db data/office.db.bak`) and/or export sanitized bindings via `GET /api/config/export`. Because all Phase 8 columns are nullable and additive, rolling back restores `data/office.db.bak` (or re-imports standard bindings for the original 6 provider IDs).
 
       npm run db:generate   # regenerate SQL after editing lib/server/db/schema.ts
       npm run db:migrate    # apply committed migrations to DATABASE_URL

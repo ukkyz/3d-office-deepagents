@@ -1,23 +1,78 @@
 {
   "default": {
-    "provider": "openai-compatible",
+    "provider": "openai",
     "model": "gpt-4.1-mini",
-    "baseUrl": "https://api.openai.com/v1",
     "apiKeyEnv": "OPENAI_API_KEY",
-    "temperature": 0
+    "temperature": 0,
+    "fallback": {
+      "provider": "anthropic",
+      "model": "claude-haiku-4-5",
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
+    }
   },
   "tiers": {
-    "0": { "provider": "anthropic", "model": "claude-sonnet-4-6", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+    "0": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
+    },
     "2": {
-      "provider": "openai-compatible",
+      "provider": "ollama",
       "model": "qwen2.5-coder:32b",
-      "baseUrl": "http://localhost:11434/v1",
-      "apiKeyEnv": "OLLAMA_API_KEY"
+      "authMode": "none"
     }
   },
   "agents": {
-    "aria": { "provider": "anthropic", "model": "claude-opus-4-6", "apiKeyEnv": "ANTHROPIC_API_KEY" },
-    "joko": { "provider": "openai-compatible", "model": "deepseek-chat", "baseUrl": "https://api.deepseek.com/v1", "apiKeyEnv": "DEEPSEEK_API_KEY" },
-    "fajar": { "provider": "openai-compatible", "model": "llama-3.3-70b-versatile", "baseUrl": "https://api.groq.com/openai/v1", "apiKeyEnv": "GROQ_API_KEY" }
+    "aria": {
+      "provider": "anthropic",
+      "model": "claude-opus-4-6",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "maxTokens": 4096
+    },
+    "bima": {
+      "provider": "google",
+      "model": "gemini-2.5-pro",
+      "apiKeyEnv": "GOOGLE_API_KEY"
+    },
+    "arka": {
+      "provider": "azure-openai",
+      "model": "gpt-4.1",
+      "azureInstanceName": "corp-aoai-prod",
+      "azureDeployment": "gpt-41-arch",
+      "apiVersion": "2024-10-21",
+      "apiKeyEnv": "AZURE_OPENAI_API_KEY"
+    },
+    "sekar": {
+      "provider": "aws-bedrock",
+      "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+      "awsRegion": "us-east-1",
+      "authMode": "aws-chain"
+    },
+    "joko": {
+      "provider": "openai-compatible",
+      "preset": "deepseek",
+      "model": "deepseek-chat",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKeyEnv": "DEEPSEEK_API_KEY"
+    },
+    "fajar": {
+      "provider": "openai-compatible",
+      "preset": "groq",
+      "model": "llama-3.3-70b-versatile",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "apiKeyEnv": "GROQ_API_KEY"
+    },
+    "dewa": {
+      "provider": "custom",
+      "model": "internal-devops-coder",
+      "baseUrl": "https://llm-gateway.example.com/v1",
+      "apiKeyEnv": "CUSTOM_LLM_API_KEY",
+      "headers": {
+        "X-Client-App": "3d-office-deepagents"
+      },
+      "headerSecrets": {
+        "X-Gateway-Tenant-Token": "CUSTOM_GATEWAY_TENANT_TOKEN"
+      }
+    }
   }
 }

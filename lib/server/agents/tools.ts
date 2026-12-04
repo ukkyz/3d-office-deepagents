@@ -1,32 +1,145 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { RunnableConfig } from "@langchain/core/runnables";
 import { tool } from "@langchain/core/tools";
+import { getConfig } from "@langchain/langgraph";
 import { z } from "zod";
 import { ArtifactSchema } from "./schemas";
 import { createTestRunner, type TestExecutionResult, type TestRunner } from "./test-runner";
 
+const PROTECTED_CONTROL_FILES = new Set(["run.json", "trace.jsonl", "events.jsonl"]);
+
+function assertNoSymlinkEscape(rootReal: string, candidatePath: string, originalInput: string): void {
+  // Walk up from candidatePath to find the deepest existing path on disk and resolve symlinks.
+  let probe = candidatePath;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (fs.existsSync(probe)) {
+    const resolvedReal = fs.realpathSync(probe);
+    if (resolvedReal !== rootReal && !resolvedReal.startsWith(rootReal + path.sep)) {
+      throw new Error(`Path "${originalInput}" escapes the active run workspace via symlink`);
+    }
+  }
+}
+
 /**
- * Resolves a relative path inside `runDir` and rejects any traversal outside it.
+ * Resolves a relative path inside `runDir` and rejects absolute paths, null bytes,
+ * `..` segments, protected control files, and symlink escapes outside `runDir`.
  */
-export function resolveRunPath(runDir: string, relativePath: string): string {
+export function resolveRunPath(
+  runDir: string,
+  relativePath: string,
+  options: { forbidControlFiles?: boolean } = {},
+): string {
+  if (typeof relativePath !== "string" || !relativePath.trim()) {
+    throw new Error("Path must be a non-empty relative path");
+  }
+  if (relativePath.includes("\0")) {
+    throw new Error("Path must not contain null bytes");
+  }
+  if (path.isAbsolute(relativePath) || /^[A-Za-z]:[/\\]/.test(relativePath) || relativePath.startsWith("\\\\")) {
+    throw new Error(`Absolute path "${relativePath}" is not permitted inside run tools`);
+  }
+
+  const normalizedSegments = relativePath.split(/[/\\]+/).filter(Boolean);
+  if (normalizedSegments.includes("..")) {
+    throw new Error(`Path "${relativePath}" escapes the active run workspace`);
+  }
+
   const root = path.resolve(runDir);
-  const cleaned = relativePath.replace(/^[/\\]+/, "");
-  const target = path.resolve(root, cleaned);
+  const rootReal = fs.existsSync(root) ? fs.realpathSync(root) : root;
+  const target = path.resolve(root, normalizedSegments.join(path.sep));
+
   if (target !== root && !target.startsWith(root + path.sep)) {
     throw new Error(`Path "${relativePath}" escapes the active run workspace`);
   }
+
+  assertNoSymlinkEscape(rootReal, target, relativePath);
+
+  const relPosix = path.relative(root, target).replace(/\\/g, "/");
+  if ((options.forbidControlFiles ?? true) && PROTECTED_CONTROL_FILES.has(relPosix)) {
+    throw new Error(`Path "${relativePath}" targets protected run control state`);
+  }
+
   return target;
+}
+
+/**
+ * Resolves an artifact filename strictly within `<runDir>/artifacts/*.json`.
+ * Rejects `..`, subdirectories escaping `artifacts/`, non-JSON extensions, and symlinks.
+ */
+export function resolveArtifactPath(runDir: string, filePath: string): string {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    throw new Error("Artifact filePath must not be empty");
+  }
+  if (filePath.includes("\0")) {
+    throw new Error("Artifact filePath must not contain null bytes");
+  }
+  if (path.isAbsolute(filePath) || /^[A-Za-z]:[/\\]/.test(filePath)) {
+    throw new Error(`Artifact filePath "${filePath}" must be relative to artifacts/`);
+  }
+
+  const segments = filePath.split(/[/\\]+/).filter(Boolean);
+  if (segments.length === 0 || segments.includes("..") || segments.includes(".")) {
+    throw new Error(`Artifact filePath "${filePath}" escapes artifacts/`);
+  }
+
+  // Allow optional leading "artifacts/" prefix if a model passes "artifacts/requirements.json",
+  // while keeping the resolved file strictly inside `<runDir>/artifacts`.
+  const innerSegments = segments[0] === "artifacts" ? segments.slice(1) : segments;
+  if (innerSegments.length === 0) {
+    throw new Error(`Artifact filePath "${filePath}" must name a JSON file inside artifacts/`);
+  }
+  const leaf = innerSegments[innerSegments.length - 1];
+  if (!leaf.endsWith(".json") || leaf.startsWith(".")) {
+    throw new Error(`Artifact filePath "${filePath}" must end with .json`);
+  }
+
+  const root = path.resolve(runDir);
+  const rootReal = fs.existsSync(root) ? fs.realpathSync(root) : root;
+  const artifactsRoot = path.resolve(root, "artifacts");
+  const target = path.resolve(artifactsRoot, innerSegments.join(path.sep));
+
+  if (!target.startsWith(artifactsRoot + path.sep)) {
+    throw new Error(`Artifact filePath "${filePath}" escapes artifacts/`);
+  }
+
+  assertNoSymlinkEscape(rootReal, target, filePath);
+  if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
+    throw new Error(`Artifact filePath "${filePath}" cannot target a symbolic link`);
+  }
+
+  return target;
+}
+
+function emitCustomEvent(config: RunnableConfig | undefined, event: Record<string, unknown>): void {
+  try {
+    const writer =
+      (config as { writer?: (chunk: unknown) => void } | undefined)?.writer ??
+      (getConfig() as { writer?: (chunk: unknown) => void } | undefined)?.writer;
+    writer?.(event);
+  } catch {
+    // Outside a streaming LangGraph context getConfig() may be unavailable; ignore cleanly.
+  }
 }
 
 export function createRunArtifactTools(runDir: string, onArtifactWritten?: (relPath: string) => void) {
   const writeArtifactTool = tool(
-    async ({ filePath, artifact }) => {
+    async ({ filePath, artifact }, config) => {
       const parsed = ArtifactSchema.parse(artifact);
-      const target = resolveRunPath(runDir, path.posix.join("artifacts", filePath));
+      const target = resolveArtifactPath(runDir, filePath);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, JSON.stringify(parsed, null, 2) + "\n", "utf8");
       const rel = path.relative(path.resolve(runDir), target).replace(/\\/g, "/");
       onArtifactWritten?.(rel);
+      emitCustomEvent(config, {
+        kind: "office.artifact",
+        path: rel,
+        artifactKind: parsed.kind,
+      });
       return JSON.stringify({ ok: true, path: rel, kind: parsed.kind });
     },
     {
@@ -42,7 +155,7 @@ export function createRunArtifactTools(runDir: string, onArtifactWritten?: (relP
 
   const readArtifactTool = tool(
     async ({ filePath }) => {
-      const target = resolveRunPath(runDir, path.posix.join("artifacts", filePath));
+      const target = resolveArtifactPath(runDir, filePath);
       if (!fs.existsSync(target)) {
         return JSON.stringify({ ok: false, error: `Artifact not found: ${filePath}` });
       }
@@ -59,11 +172,14 @@ export function createRunArtifactTools(runDir: string, onArtifactWritten?: (relP
 
   const listArtifactsTool = tool(
     async () => {
-      const artifactsDir = resolveRunPath(runDir, "artifacts");
+      const artifactsDir = path.resolve(runDir, "artifacts");
       if (!fs.existsSync(artifactsDir)) {
         return JSON.stringify({ artifacts: [] });
       }
-      const entries = fs.readdirSync(artifactsDir).sort();
+      const entries = fs
+        .readdirSync(artifactsDir)
+        .filter((f) => f.endsWith(".json"))
+        .sort();
       return JSON.stringify({ artifacts: entries });
     },
     {
@@ -94,12 +210,17 @@ export type RunTestsToolOptions = {
 export function createRunTestsTool(options: RunTestsToolOptions) {
   const runner = options.runner ?? createTestRunner();
   return tool(
-    async ({ specPaths, grep, targetUrl, phase }) => {
+    async ({ specPaths, grep, targetUrl, phase }, config) => {
       const effectiveUrl = targetUrl ?? options.defaultTargetUrl ?? process.env.BASE_URL ?? "http://127.0.0.1:3000";
       const results: { specPath: string; result: TestExecutionResult }[] = [];
 
+      emitCustomEvent(config, {
+        kind: "office.tests.started",
+        specCount: specPaths.length,
+        phase: phase ?? null,
+      });
+
       for (const specPath of specPaths) {
-        // Validate path stays inside the active run directory before running.
         const resolved = resolveRunPath(options.runDir, specPath);
         const rel = path.relative(path.resolve(options.runDir), resolved).replace(/\\/g, "/");
         const res = await runner.run({
@@ -140,6 +261,16 @@ export function createRunTestsTool(options: RunTestsToolOptions) {
           ...(result.error ? { error: result.error } : {}),
         })),
       };
+
+      emitCustomEvent(config, {
+        kind: "office.tests.completed",
+        phase: phase ?? null,
+        executed: aggregated.executed,
+        total: aggregated.total,
+        passed: aggregated.passed,
+        failed: aggregated.failed,
+      });
+
       return JSON.stringify(aggregated);
     },
     {

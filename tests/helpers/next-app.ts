@@ -23,6 +23,7 @@ import * as runTests from "../../app/api/runs/[id]/tests/route";
 import * as runTestById from "../../app/api/runs/[id]/tests/[testRunId]/route";
 import * as runArtifacts from "../../app/api/runs/[id]/artifacts/route";
 import * as runBundle from "../../app/api/runs/[id]/bundle/route";
+import * as runEvents from "../../app/api/runs/[id]/events/route";
 
 type Handler = (request: Request, context: { params: Promise<Record<string, string>> }) => Promise<Response>;
 type RouteModule = Record<string, unknown>;
@@ -58,6 +59,7 @@ const routes: { path: string; module: RouteModule }[] = [
 const runTestDetailPattern = /^\/api\/runs\/([^/]+)\/tests\/([^/]+)$/;
 
 const runRoutes: { pattern: RegExp; module: RouteModule }[] = [
+  { pattern: /^\/api\/runs\/([^/]+)\/events$/, module: runEvents },
   { pattern: /^\/api\/runs\/([^/]+)\/tests$/, module: runTests },
   { pattern: /^\/api\/runs\/([^/]+)\/cancel$/, module: runCancel },
   { pattern: /^\/api\/runs\/([^/]+)\/gate$/, module: runGate },

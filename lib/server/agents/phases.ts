@@ -15,6 +15,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { acceptanceOf, collectArtifacts, requirementsOf, securityOf } from "./artifacts";
+import { StreamChunkNormalizer, type UnsequencedRunEvent } from "./events";
 import type { PhasePlan } from "./gates";
 import { buildPlaybook, persistPlaybook } from "./playbook";
 import {
@@ -31,6 +32,10 @@ export type PhaseGraph = {
   invoke: (input: { messages: { role: string; content: string }[] }, config?: unknown) => Promise<{
     structuredResponse?: PhaseOutput;
   } & Record<string, unknown>>;
+  stream?: (
+    input: { messages: { role: string; content: string }[] },
+    config?: unknown,
+  ) => Promise<AsyncIterable<unknown>>;
   agentCount: number;
   secrets: string[];
   rootAgentId: string;
@@ -58,6 +63,8 @@ export type PhaseExecutorDeps = {
   onTddCheck?: (info: { iteration: number; tddVerified: boolean; reason?: string }) => void;
   /** Fired when real test execution was unavailable or errored. */
   onTestUnavailable?: (info: { iteration: number; status: string; reason: string }) => void;
+  /** Phase 9: Fired for normalized live stream events emitted during phase execution. */
+  onStreamEvent?: (event: UnsequencedRunEvent) => void;
   /** The run's own metadata, used to stamp synthesized artifacts. */
   run: () => RunMetadata;
   /** Optional test runner override (for tests or configured local/docker substrate). */
@@ -312,6 +319,14 @@ export async function executePhase(options: {
 
   if (isIteration) {
     specPath = ensureSpecForIteration(deps.run(), runDir);
+    deps.onStreamEvent?.({
+      type: "tests.started",
+      phaseId: phase.id,
+      agentId: "qori",
+      parentAgentId: graph.rootAgentId,
+      namespace: [],
+      payload: { iteration: iterationNumber, testPhase: "RED" },
+    });
     redResult = await runner.run({
       runId: run.runId,
       runDir,
@@ -321,6 +336,21 @@ export async function executePhase(options: {
       phase: "RED",
       signal: deps.signal,
       secrets: graph.secrets,
+    });
+    deps.onStreamEvent?.({
+      type: "tests.completed",
+      phaseId: phase.id,
+      agentId: "qori",
+      parentAgentId: graph.rootAgentId,
+      namespace: [],
+      payload: {
+        iteration: iterationNumber,
+        testPhase: "RED",
+        executed: redResult.executed,
+        total: redResult.total,
+        passed: redResult.passed,
+        failed: redResult.failed,
+      },
     });
     if (!redResult.executed) {
       deps.onTestUnavailable?.({
@@ -353,25 +383,57 @@ export async function executePhase(options: {
       throw Object.assign(new Error("Run cancelled"), { name: "RunCancelledError", code: "RUN_CANCELLED" });
     }
     const recursionLimit = Number(process.env.DEEPAGENTS_RECURSION_LIMIT) || 50;
-    const result = await Promise.race([
-      graph.invoke(
-        { messages: [{ role: "user", content: phasePrompt(run, phase) }] },
-        {
+    const phaseInput = { messages: [{ role: "user", content: phasePrompt(run, phase) }] };
+
+    const abortPromise = new Promise<never>((_, reject) => {
+      combinedSignal.addEventListener(
+        "abort",
+        () => reject(combinedSignal.reason instanceof Error ? combinedSignal.reason : new Error("Phase aborted")),
+        { once: true },
+      );
+    });
+
+    if (graph.stream) {
+      const normalizer = new StreamChunkNormalizer({
+        rootAgentId: graph.rootAgentId,
+        phaseId: phase.id,
+        secrets: graph.secrets,
+      });
+
+      const consumeStream = async (): Promise<PhaseOutput | undefined> => {
+        const iterable = await graph.stream!(phaseInput, {
+          metadata: { phase: phase.id, runId: run.runId },
+          recursionLimit: deps.recursionLimit ?? recursionLimit,
+          signal: combinedSignal,
+          streamMode: ["updates", "messages", "custom", "values"],
+          subgraphs: true,
+          ...(deps.callbacks?.length ? { callbacks: deps.callbacks } : {}),
+        });
+        for await (const rawChunk of iterable) {
+          if (combinedSignal.aborted) {
+            throw combinedSignal.reason instanceof Error ? combinedSignal.reason : new Error("Phase aborted");
+          }
+          const normalized = normalizer.ingest(rawChunk);
+          for (const ev of normalized) {
+            deps.onStreamEvent?.(ev);
+          }
+        }
+        return normalizer.structuredResponse;
+      };
+
+      structuredResponse = await Promise.race([consumeStream(), abortPromise]);
+    } else {
+      const result = await Promise.race([
+        graph.invoke(phaseInput, {
           metadata: { phase: phase.id, runId: run.runId },
           recursionLimit: deps.recursionLimit ?? recursionLimit,
           signal: combinedSignal,
           ...(deps.callbacks?.length ? { callbacks: deps.callbacks } : {}),
-        },
-      ),
-      new Promise<never>((_, reject) => {
-        combinedSignal.addEventListener(
-          "abort",
-          () => reject(combinedSignal.reason instanceof Error ? combinedSignal.reason : new Error("Phase aborted")),
-          { once: true },
-        );
-      }),
-    ]);
-    structuredResponse = result.structuredResponse;
+        }),
+        abortPromise,
+      ]);
+      structuredResponse = result.structuredResponse;
+    }
   } catch (err) {
     if (isAbortOrBudgetError(err)) {
       throw err;
@@ -384,6 +446,14 @@ export async function executePhase(options: {
   }
 
   if (isIteration && redResult?.executed) {
+    deps.onStreamEvent?.({
+      type: "tests.started",
+      phaseId: phase.id,
+      agentId: "qori",
+      parentAgentId: graph.rootAgentId,
+      namespace: [],
+      payload: { iteration: iterationNumber, testPhase: "GREEN" },
+    });
     greenResult = await runner.run({
       runId: run.runId,
       runDir,
@@ -393,6 +463,21 @@ export async function executePhase(options: {
       phase: "GREEN",
       signal: deps.signal,
       secrets: graph.secrets,
+    });
+    deps.onStreamEvent?.({
+      type: "tests.completed",
+      phaseId: phase.id,
+      agentId: "qori",
+      parentAgentId: graph.rootAgentId,
+      namespace: [],
+      payload: {
+        iteration: iterationNumber,
+        testPhase: "GREEN",
+        executed: greenResult.executed,
+        total: greenResult.total,
+        passed: greenResult.passed,
+        failed: greenResult.failed,
+      },
     });
   }
 

@@ -1,10 +1,11 @@
-// Phase 7: model resilience — bounded retries with backoff, per-agent fallback
-// switching (recorded in traces), provider circuit breakers, and sanitized errors.
+// Model resilience — bounded retries with backoff, per-agent fallback switching
+// (recorded in traces and live stream), provider circuit breakers, sanitized
+// errors, DeepAgents 1.17.1 model identity delegation, and chunk streaming.
 import { BaseChatModel, type BaseChatModelCallOptions } from "@langchain/core/language_models/chat_models";
 import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
-import { AIMessage, type BaseMessage } from "@langchain/core/messages";
-import type { ChatResult } from "@langchain/core/outputs";
-import { RunnableLambda, type Runnable } from "@langchain/core/runnables";
+import { AIMessage, AIMessageChunk, type BaseMessage } from "@langchain/core/messages";
+import { ChatGenerationChunk, type ChatResult } from "@langchain/core/outputs";
+import { RunnableLambda } from "@langchain/core/runnables";
 import { redactSecrets } from "../redact";
 
 export type CircuitState = "closed" | "open" | "half-open";
@@ -124,7 +125,6 @@ export function resetCircuitBreakers(): void {
 
 export function sanitizeProviderError(err: unknown, secrets: string[] = []): string {
   const raw = err instanceof Error ? err.message : String(err);
-  // Strip stack traces or multi-line response dumps and redact any key material.
   const firstLine = raw.split(/\r?\n/)[0]?.trim() || "Provider request failed";
   const withoutPayload = firstLine.replace(/\s+response=\{.*$/i, "").slice(0, 400);
   return redactSecrets(withoutPayload, secrets);
@@ -139,8 +139,16 @@ export type FallbackSwitchEvent = {
 
 export type RunnableTarget = {
   invoke: (input: unknown, options?: unknown) => Promise<unknown>;
+  stream?: (input: unknown, options?: unknown) => Promise<AsyncIterable<unknown>>;
   bindTools?: (tools: unknown, kwargs?: unknown) => unknown;
   withStructuredOutput?: (schema: unknown, config?: unknown) => unknown;
+  getName?: () => string;
+  modelName?: string;
+  model_name?: string;
+  model?: string;
+  _defaultConfig?: Record<string, unknown>;
+  profile?: Record<string, unknown>;
+  bound?: unknown;
 };
 
 export type ResilientModelOptions = {
@@ -149,6 +157,8 @@ export type ResilientModelOptions = {
   primaryProvider: string;
   primaryKey: string;
   primary: RunnableTarget;
+  /** Original unbound primary model so DeepAgents can inspect class & model metadata even after bindTools. */
+  identityTarget?: RunnableTarget;
   fallbackLabel?: string | null;
   fallbackProvider?: string | null;
   fallbackKey?: string | null;
@@ -179,20 +189,76 @@ function isAbortOrBudget(err: unknown): boolean {
   );
 }
 
+function unwrapIdentityTarget(target: RunnableTarget | undefined): RunnableTarget | undefined {
+  let cur: unknown = target;
+  for (let i = 0; i < 4 && cur && typeof cur === "object"; i++) {
+    const candidate = cur as RunnableTarget;
+    if (
+      candidate.modelName !== undefined ||
+      candidate.model_name !== undefined ||
+      typeof candidate.model === "string"
+    ) {
+      return candidate;
+    }
+    if (candidate.bound && typeof candidate.bound === "object") {
+      cur = candidate.bound;
+      continue;
+    }
+    break;
+  }
+  return target;
+}
+
 /**
  * Wraps a primary model (and optional fallback model) with bounded backoff
- * retries, circuit-breaker checks and traceable fallback switching.
+ * retries, circuit-breaker checks, traceable fallback switching, and native
+ * DeepAgents model-identity delegation.
  */
 export class ResilientChatModel extends BaseChatModel {
   private readonly cfg: ResilientModelOptions;
+  private readonly identity: RunnableTarget | undefined;
 
   constructor(cfg: ResilientModelOptions) {
     super({});
     this.cfg = cfg;
+    this.identity = unwrapIdentityTarget(cfg.identityTarget ?? cfg.primary);
   }
 
   _llmType(): string {
     return `resilient(${this.cfg?.primaryLabel ?? "model"})`;
+  }
+
+  /** Delegates class/model identity so DeepAgents 1.17.1 resolves native harness profiles & middleware. */
+  override getName(): string {
+    const delegated = this.identity?.getName?.();
+    if (delegated && delegated !== "RunnableBinding" && delegated !== "RunnableSequence") {
+      return delegated;
+    }
+    return super.getName();
+  }
+
+  get modelName(): string | undefined {
+    return (
+      this.identity?.modelName ??
+      this.identity?.model_name ??
+      (typeof this.identity?.model === "string" ? this.identity.model : undefined)
+    );
+  }
+
+  get model_name(): string | undefined {
+    return this.modelName;
+  }
+
+  get model(): string | undefined {
+    return this.modelName;
+  }
+
+  get _defaultConfig(): Record<string, unknown> | undefined {
+    return this.identity?._defaultConfig;
+  }
+
+  override get profile(): Record<string, unknown> {
+    return this.identity?.profile ?? {};
   }
 
   private async invokeTargetWithRetry(
@@ -283,6 +349,38 @@ export class ResilientChatModel extends BaseChatModel {
     throw new Error(`Model ${this.cfg.primaryLabel} failed: ${reason}`);
   }
 
+  override async *_streamResponseChunks(
+    messages: BaseMessage[],
+    options: this["ParsedCallOptions"],
+    runManager?: CallbackManagerForLLMRun,
+  ): AsyncGenerator<ChatGenerationChunk> {
+    // Delegate through _generate so retry, circuit-breaker, fallback switching,
+    // and token-budget accounting apply identically to streamed runs.
+    const result = await this._generate(messages, options, runManager);
+    for (const gen of result.generations) {
+      const msg = gen.message as AIMessage;
+      const chunkMsg = new AIMessageChunk({
+        content: msg.content,
+        additional_kwargs: msg.additional_kwargs,
+        response_metadata: msg.response_metadata,
+        tool_calls: msg.tool_calls,
+        invalid_tool_calls: msg.invalid_tool_calls,
+        usage_metadata: msg.usage_metadata,
+        id: msg.id,
+      });
+      const text = typeof msg.content === "string" ? msg.content : "";
+      const genChunk = new ChatGenerationChunk({
+        text,
+        message: chunkMsg,
+        generationInfo: gen.generationInfo,
+      });
+      if (text) {
+        await runManager?.handleLLMNewToken(text);
+      }
+      yield genChunk;
+    }
+  }
+
   override bindTools(
     tools: Parameters<NonNullable<BaseChatModel["bindTools"]>>[0],
     kwargs?: Record<string, unknown>,
@@ -301,6 +399,7 @@ export class ResilientChatModel extends BaseChatModel {
     return new ResilientChatModel({
       ...this.cfg,
       primary: boundPrimary,
+      identityTarget: this.identity ?? this.cfg.primary,
       fallback: boundFallback,
     }) as this;
   }
@@ -361,7 +460,7 @@ function toChatResult(answer: unknown): ChatResult {
             : {
                 content:
                   typeof (answer as { content?: unknown })?.content === "string"
-                    ? ((answer as { content: string }).content)
+                    ? (answer as { content: string }).content
                     : JSON.stringify((answer as { content?: unknown })?.content ?? answer ?? ""),
                 ...((answer as { tool_calls?: unknown[] })?.tool_calls
                   ? { tool_calls: (answer as { tool_calls: AIMessage["tool_calls"] }).tool_calls }
@@ -369,7 +468,19 @@ function toChatResult(answer: unknown): ChatResult {
               },
         );
   const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+  const usage = msg.usage_metadata;
   return {
     generations: [{ text, message: msg }],
+    ...(usage
+      ? {
+          llmOutput: {
+            tokenUsage: {
+              promptTokens: usage.input_tokens,
+              completionTokens: usage.output_tokens,
+              totalTokens: usage.total_tokens,
+            },
+          },
+        }
+      : {}),
   };
 }
