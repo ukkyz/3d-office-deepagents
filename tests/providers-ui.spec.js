@@ -1,7 +1,7 @@
 // Browser test for the AI Providers tab. The API is stubbed with page.route so the
-// test never touches a provider; the last test runs against the plain static server.
+// test never touches a provider; the last test simulates an unreachable API.
 import { test, expect } from '@playwright/test';
-import { AGENTS } from '../src/sim/org.js';
+import { AGENTS } from '../lib/office/sim/org.js';
 
 const PROVIDERS = [
   { id: 'openai', label: 'OpenAI' },
@@ -114,6 +114,8 @@ test('org tree and agent card show the resolved model, and Live AI unlocks', asy
   await expect(page.getByTestId('card-model')).toContainText('key …5f22');
   await expect(page.getByTestId('card-model')).toContainText('via agent');
 
+  // The agent card overlays the request controls; close it before continuing.
+  await page.locator('#card-x').click();
   await page.getByTestId('mode-live').click();
   await expect(page.getByTestId('mode-note')).toContainText('simulated engine');
 
@@ -124,10 +126,12 @@ test('org tree and agent card show the resolved model, and Live AI unlocks', asy
   await expect(page.locator('body')).toHaveAttribute('data-status', 'complete');
 });
 
-test('without an API server the tab is read-only and the simulation still runs', async ({ page }) => {
-  const errors = await open(page); // no stubs: serve.mjs answers /api/config with HTML
+test('when the API is unavailable the tab is read-only and the simulation still runs', async ({ page }) => {
+  // Simulate a dead API: the same-origin Next server is running, but /api answers HTML.
+  await page.route('**/api/**', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><html></html>' }));
+  const errors = await open(page);
   await expect(page.getByTestId('mode-live')).toBeDisabled();
-  await expect(page.getByTestId('mode-note')).toContainText('not running');
+  await expect(page.getByTestId('mode-note')).toContainText('not reachable');
   await expect(page.getByTestId('model-aria')).toHaveText('sim');
 
   await page.getByTestId('tab-providers').click();

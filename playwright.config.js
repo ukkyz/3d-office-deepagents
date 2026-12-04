@@ -11,9 +11,9 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: [['list']],
-  webServer: { command: 'node serve.mjs', port: 4173, reuseExistingServer: true },
+  webServer: { command: 'npm run start', port: 3000, reuseExistingServer: true },
   use: {
-    baseURL: 'http://localhost:4173',
+    baseURL: 'http://localhost:3000',
     viewport: { width: 1440, height: 860 },
     trace: 'retain-on-failure',
     launchOptions: {

@@ -5,8 +5,8 @@ import { createServer } from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { app } from '../server/index.ts';
-import { closeDb } from '../server/db/client.ts';
+import { app } from './helpers/next-app.ts';
+import { closeDb } from '../lib/server/db/client.ts';
 
 const DIR = mkdtempSync(join(tmpdir(), 'console-'));
 

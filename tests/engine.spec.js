@@ -4,9 +4,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Engine } from '../src/sim/engine.js';
-import { AGENTS, AGENT_BY_ID } from '../src/sim/org.js';
-import { makeZip } from '../src/sim/playbook.js';
+import { Engine } from '../lib/office/sim/engine.js';
+import { AGENTS, AGENT_BY_ID } from '../lib/office/sim/org.js';
+import { makeZip } from '../lib/office/sim/playbook.js';
 
 const REQ = { type: 'new', title: 'e-Faktur PPN tax invoice module with approval workflow', details: 'Indonesian ERP, monthly tax report', iterations: 2, seed: 'T-1', inject: true };
 
