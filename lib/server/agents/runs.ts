@@ -81,6 +81,7 @@ export class RunManager {
     status?: RunMetadata["status"];
     autoApprove?: boolean;
     maxGateAttempts?: number;
+    budget?: RunMetadata["budget"];
   }): { run: RunMetadata; dir: string } {
     const runId = input.runId ?? makeRunId(input.title);
     const dir = this.runDir(runId);
@@ -104,6 +105,7 @@ export class RunManager {
       autoApprove: input.autoApprove ?? false,
       maxGateAttempts: input.maxGateAttempts ?? 3,
       checkpoints: [],
+      ...(input.budget ? { budget: input.budget } : {}),
     });
     this.writeRun(run);
     return { run, dir };

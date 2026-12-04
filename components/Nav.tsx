@@ -12,8 +12,14 @@ const LINKS = [
   { href: "/workflow", label: "Workflow" },
 ];
 
-export default function Nav() {
+export default function Nav({ session }: { session?: { user: string; role: string } | null }) {
   const pathname = usePathname();
+
+  const logout = async () => {
+    await fetch("/api/auth/logout", { method: "POST", cache: "no-store" });
+    window.location.reload();
+  };
+
   return (
     <header className="topbar">
       <Link href="/console" className="brand">
@@ -28,6 +34,16 @@ export default function Nav() {
         ))}
       </nav>
       <span className="right" />
+      {session && (
+        <>
+          <span className="pill" data-testid="session-user">
+            {session.user} ({session.role})
+          </span>
+          <button type="button" onClick={logout} data-testid="logout-button">
+            Sign out
+          </button>
+        </>
+      )}
       <a className="badge" href="/" target="_blank" rel="noreferrer">
         open 3D office ↗
       </a>

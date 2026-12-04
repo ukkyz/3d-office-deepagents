@@ -32,50 +32,75 @@ One provider binding per agent: provider, model, base URL, key environment varia
 
 Keys never leave the server: copy `.env.example` to `.env`, export the variables it names, and the API only reports `configured` plus the last four characters of the key. `POST /api/config/test` runs a one-shot probe (completion + tool-calling round trip) for a binding and stores the result.
 
-    GET    /api/health                  liveness, package versions, database status
-    GET    /api/config                  providers, bindings, resolved agents, probes
-    PUT    /api/config                  validate and persist bindings
-    GET    /api/config/export           same JSON shape as agents.json
+    GET    /api/health                  readiness probe (DB, run store, test runner, circuit breakers, LangSmith)
+    POST   /api/auth/login              authenticate operator/viewer; sets httpOnly SameSite=Lax cookie
+    POST   /api/auth/logout             clears session cookie
+    GET    /api/auth/session            current signed-in session (or unauthenticated)
+    GET    /api/config                  providers, sanitized bindings, resolved agents, probes (public for 3D demo)
+    PUT    /api/config                  validate and persist bindings (operator)
+    GET    /api/config/export           same JSON shape as agents.json (viewer+)
     GET    /api/config?format=json      alias for the export
-    POST   /api/config/test             run and persist a capability probe
-    GET    /api/agents                  resolved bindings and the org tree
-    GET    /api/office                  saved 3D layout/roster, or defaults
-    PUT    /api/office                  validate and persist an edited layout/roster
-    POST   /api/office/reset            restore the shipped layout/roster
-    GET    /api/context?agentId=…       context/request envelope for an agent
-    GET    /api/workflow                delivery workflow and integration roadmap
-    GET    /api/traces?limit=…          recent AI calls with token usage
-    GET    /api/traces/:id              one full trace
-    DELETE /api/traces                  clear the trace history
+    POST   /api/config/test             run and persist a capability probe (operator)
+    GET    /api/agents                  resolved bindings and the org tree (viewer+)
+    GET    /api/office                  saved 3D layout/roster, or defaults (public for 3D demo)
+    PUT    /api/office                  validate and persist an edited layout/roster (operator)
+    POST   /api/office/reset            restore the shipped layout/roster (operator)
+    GET    /api/context?agentId=…       context/request envelope for an agent (viewer+)
+    GET    /api/workflow                delivery workflow and integration roadmap (public)
+    GET    /api/traces?limit=…          recent AI calls with token usage (viewer+)
+    GET    /api/traces/:id              one full trace (viewer+)
+    DELETE /api/traces                  clear the trace history (operator)
 
-Phases 4 and 5 add the gate (human-in-the-loop) and artifact/playbook runtime. Phase 3 (live SSE streaming into the 3D office) is still on the roadmap in `docs/deepagents-integration-plan.md`; the scripted office engine is untouched and remains the offline demo.
+Phases 4–7 add the gate (human-in-the-loop), artifact/playbook, real test execution, and hardening runtimes. Phase 3 (live SSE streaming into the 3D office) is still on the roadmap in `docs/deepagents-integration-plan.md`; the scripted office engine is untouched and remains the offline demo.
 
-## Delivery runs, gates and artifacts (Phases 4–5)
+## Delivery runs, gates, tests and hardening (Phases 4–7)
 
 A real run is one LangGraph state machine (`lib/server/agents/run-graph.ts`): every SDLC phase executes through the DeepAgents hierarchy built by `graph.ts`, and each gate node calls `interrupt()`. The runner persists each phase and gate transition to `run.json` + `trace.jsonl`, so a decision is accepted even after a process restart (the graph is rebuilt from the persisted phase index).
 
     runs/<runId>/
-      run.json                  run status, gates (pending/awaiting_approval/approved/rejected), phases, checkpoints
+      run.json                  run status, gates, phases, checkpoints, budget, usage, cancellation
       trace.jsonl               append-only event log (key material redacted)
       artifacts/*.json          validated SDLC artifacts (see CORE_ARTIFACT_KINDS in schemas.ts)
+      tests/*.json              persisted test execution records (Phase 6)
       playbook/                 PLAYBOOK.md, *.feature, *.spec.js, playwright.config.js, bundle.zip
 
-Gate ids mirror the delivery workflow: `G1` Requirements Review, `G2` Design Review, `G3.<n>` Iteration Exit, `G4` Go / No-Go. A rejection sends the phase back to rework while the review budget (`--max-gate-attempts`, default 3) lasts; exhausting it fails the run cleanly. A gate only pauses while it is `awaiting_approval`; `approved` and `rejected` are terminal for that attempt and the full decision history (reviewer, decision, note, timestamp) is append-only.
+Gate ids mirror the delivery workflow: `G1` Requirements Review, `G2` Design Review, `G3.<n>` Iteration Exit, `G4` Go / No-Go. A rejection sends the phase back to rework while the review budget (`--max-gate-attempts`, default 3) lasts; exhausting it fails the run cleanly. Unresolved `critical` or `high` findings in `security-findings` block `G3.n` and `G4` approval (`409 SECURITY_BLOCKED`).
 
-    GET    /api/runs                          list runs: status, gate register, artifact counts
-    POST   /api/runs                          { title, requestType?, iterations?, autoApprove?, dryRun? } → run paused at its first gate
-    GET    /api/runs/:id                      run metadata, gates, phases, artifacts, trace tail
-    POST   /api/runs/:id/gate                 { gateId?, decision: "approve"|"reject", note?, reviewer? }
-    GET    /api/runs/:id/artifacts            validated artifacts + rendered PLAYBOOK/feature/spec
-    GET    /api/runs/:id/bundle               ZIP (PLAYBOOK.md, Gherkin, Playwright spec + config, manifest)
+    GET    /api/runs                          list runs (viewer+)
+    POST   /api/runs                          start a delivery run (operator)
+    GET    /api/runs/:id                      run metadata, gates, diagnostics, testRuns, trace tail (viewer+)
+    POST   /api/runs/:id/gate                 approve/reject gate using authenticated reviewer identity (operator)
+    POST   /api/runs/:id/cancel               cancel active/paused run and kill active test processes (operator)
+    POST   /api/runs/:id/tests                queue Playwright test execution (`202` with `testRunId`, `409` if in flight) (operator)
+    GET    /api/runs/:id/tests                list test execution records for a run (viewer+)
+    GET    /api/runs/:id/tests/:testRunId     inspect a single test execution record (viewer+)
+    GET    /api/runs/:id/artifacts            validated artifacts + rendered PLAYBOOK/feature/spec (viewer+)
+    GET    /api/runs/:id/bundle               ZIP (PLAYBOOK.md, Gherkin, Playwright spec + config, manifest) (viewer+)
 
-No key material reaches `run.json`, `trace.jsonl`, artifacts, the API responses or the ZIP; errors are redacted before they are persisted or thrown.
+### Real test execution (Phase 6)
+
+- `TestRunner` (`lib/server/agents/test-runner.ts`) supports `off` (default), `local` (`DEEPAGENTS_TEST_EXECUTION=local` + `DEEPAGENTS_TEST_ALLOWED_URLS` allowlist), and `docker` (`--network none --read-only` + pinned `mcr.microsoft.com/playwright:v1.58.0-noble` + read-only workspace mount).
+- `run_tests` tool is bound exclusively to QA agents (`qori`, `tari`, `fajar`) and writes no artifacts directly.
+- Iteration phases execute RED (before implementation) and GREEN (after build), persisting `test-results-<n>.json` with `tddVerified: true` only when RED failures precede GREEN passes, and degrading honestly to `provenance: "execution unavailable"` (`tddVerified: false`) when execution is disabled or unavailable.
+
+### Hardening & deployment (Phase 7)
+
+- **Auth & RBAC (`lib/server/auth.ts`)**: `scrypt`-hashed credentials (`DEEPAGENTS_ADMIN_USER`/`DEEPAGENTS_ADMIN_PASSWORD_HASH` for `operator`, `DEEPAGENTS_VIEWER_*` for `viewer`), HMAC-signed `httpOnly` `SameSite=Lax` cookies (`Secure` on HTTPS/prod). The `/` scripted 3D office demo and `/api/health` remain publicly readable; `/console`, `/runs`, `/traces`, `/office`, `/context`, `/workflow` and protected APIs require authentication.
+- **Rate limiting (`lib/server/rate-limit.ts`)**: sliding-window per-session and global limits on mutating routes returning `429` + `Retry-After`.
+- **Budgets & cancellation (`lib/server/agents/budget.ts`)**: `RunBudgetAccountant` enforces `maxModelCalls`, `maxToolCalls`, `maxWallClockMs`, `maxTokens`, and `maxCostUsd`, plus per-phase timeouts and explicit LangGraph `recursionLimit`.
+- **Model resilience (`lib/server/llm/resilience.ts`)**: optional per-agent `fallback` binding with bounded backoff retries, traceable fallback switching (`model_fallback_switch`), sanitized errors, and per-provider circuit breakers surfaced on `/api/health`.
+- **Observability (`lib/server/observability.ts`)**: `LANGSMITH_TRACING` is off by default; structured JSON logs redact all provider, session, and LangSmith secrets.
+- **Containers & CI**: see `Dockerfile` (multi-stage Node 22, non-root `node` user, `runs/` & `data/` volumes, `HEALTHCHECK`), `docker-compose.yml`, and `.github/workflows/ci.yml`.
+
+No key material reaches `run.json`, `trace.jsonl`, artifacts, logs, API responses or the ZIP; errors are redacted before they are persisted or thrown.
 
 ### CLI
 
     npm run agent -- "e-Faktur tax invoice module" --iterations 2     # pauses at G1
     npm run agent -- approve <runId> G1 --note "scope frozen" --reviewer "product.owner"
     npm run agent -- reject  <runId> G2 --note "NFRs incomplete"
+    npm run agent -- tests   <runId> --grep @G3.1 [--json]
+    npm run agent -- cancel  <runId> --note "superseded" [--json]
     npm run agent -- "Demo request" --auto-approve                    # headless: every gate auto-approved
     npm run agent -- list [--status awaiting_approval] [--json]
     npm run agent -- status <runId> [--json]

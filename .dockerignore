@@ -1,0 +1,11 @@
+node_modules
+.next
+.git
+runs
+data
+test-results
+playwright-report
+.env
+.env.*
+!.env.example
+config/agents.json

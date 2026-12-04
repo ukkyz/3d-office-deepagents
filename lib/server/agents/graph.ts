@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import {
   createDeepAgent,
@@ -5,13 +6,24 @@ import {
   type CompiledSubAgent,
   type SubAgent,
 } from "deepagents";
+import { authSecrets } from "../auth";
 import { loadConfig, type AgentConfig } from "../config/store";
 import { buildModel } from "../llm/factory";
-import { resolveBinding, type Env, type ResolvedBinding } from "../llm/registry";
+import { defaultKeyEnv, resolveBinding, type Env, type ResolvedBinding } from "../llm/registry";
+import {
+  ResilientChatModel,
+  type CircuitBreakerRegistry,
+  type FallbackSwitchEvent,
+  type RunnableTarget,
+} from "../llm/resilience";
+import { observabilitySecrets } from "../observability";
 import { AGENT_BY_ID, AGENTS, TIERS, directReports, type OfficeAgent } from "../org";
 import { redactSecrets } from "../redact";
 import { PhaseOutputSchema } from "./schemas";
-import { createRunArtifactTools } from "./tools";
+import type { TestExecutionResult, TestRunner } from "./test-runner";
+import { createRunArtifactTools, createRunTestsTool } from "./tools";
+
+export const QA_AGENT_IDS = new Set(["qori", "tari", "fajar"]);
 
 export type ModelResolver = (
   agent: OfficeAgent,
@@ -63,12 +75,17 @@ export async function defaultModelResolver(
 }
 
 export function collectSecrets(config: AgentConfig, env: Env): string[] {
-  const secrets = new Set<string>();
+  const secrets = new Set<string>([...observabilitySecrets(env), ...authSecrets(env)]);
   for (const agent of AGENTS) {
     const resolved = resolveBinding(agent, config, env);
     if (resolved) {
       const val = env[resolved.apiKeyEnv];
       if (val) secrets.add(val);
+      if (resolved.binding.fallback) {
+        const fbEnv = resolved.binding.fallback.apiKeyEnv ?? defaultKeyEnv(resolved.binding.fallback.provider);
+        const fbVal = env[fbEnv];
+        if (fbVal) secrets.add(fbVal);
+      }
     }
   }
   return [...secrets];
@@ -103,30 +120,101 @@ export async function inspectAgentGraph(options?: {
   });
 }
 
+export function toolsForOfficeAgent(
+  agentId: string,
+  artifactTools: ReturnType<typeof createRunArtifactTools>,
+  runTestsTool: ReturnType<typeof createRunTestsTool> | null,
+) {
+  if (runTestsTool && QA_AGENT_IDS.has(agentId)) {
+    return [...artifactTools, runTestsTool];
+  }
+  return artifactTools;
+}
+
 export async function createOfficeAgentGraph(options: {
+  runId?: string;
   runDir: string;
   config?: AgentConfig;
   env?: Env;
   modelResolver?: ModelResolver;
   onArtifactWritten?: (relPath: string) => void;
+  testRunner?: TestRunner;
+  targetUrl?: string;
+  signal?: AbortSignal;
+  onTestResult?: (specPath: string, result: TestExecutionResult) => void;
+  onFallbackSwitch?: (event: FallbackSwitchEvent) => void;
+  circuitBreakers?: CircuitBreakerRegistry;
+  maxRetries?: number;
 }) {
   const env = options.env ?? process.env;
   const config = options.config ?? (await loadConfig()).config;
   const resolveModel = options.modelResolver ?? defaultModelResolver;
   const secrets = collectSecrets(config, env);
+  const runId = options.runId ?? path.basename(path.resolve(options.runDir));
 
   const backend = new FilesystemBackend({
     rootDir: options.runDir,
     virtualMode: true,
   });
   const artifactTools = createRunArtifactTools(options.runDir, options.onArtifactWritten);
+  const runTestsTool = createRunTestsTool({
+    runId,
+    runDir: options.runDir,
+    runner: options.testRunner,
+    defaultTargetUrl: options.targetUrl,
+    secrets,
+    signal: options.signal,
+    onTestResult: options.onTestResult,
+  });
 
   const resolvedModels = new Map<string, BaseChatModel>();
   for (const agent of AGENTS) {
     const binding = resolveBinding(agent, config, env);
     try {
-      const model = await resolveModel(agent, binding, env);
-      resolvedModels.set(agent.id, model);
+      const primary = await resolveModel(agent, binding, env);
+      let fallback: BaseChatModel | null = null;
+      let fallbackLabel: string | null = null;
+      let fallbackProvider: string | null = null;
+      let fallbackKey: string | null = null;
+
+      if (binding?.binding.fallback) {
+        const fb = binding.binding.fallback;
+        const fbEnv = fb.apiKeyEnv ?? defaultKeyEnv(fb.provider);
+        const fbResolved: ResolvedBinding = {
+          agentId: agent.id,
+          binding: fb,
+          source: binding.source,
+          apiKeyEnv: fbEnv,
+          configured: Boolean((env[fbEnv] ?? "").trim()),
+        };
+        fallback = await resolveModel(agent, fbResolved, env);
+        fallbackLabel = `${fb.provider}/${fb.model}`;
+        fallbackProvider = fb.provider;
+        fallbackKey = `${fb.provider}:${fb.baseUrl ?? "default"}`;
+      }
+
+      const primaryProvider = binding?.binding.provider ?? "custom";
+      const primaryLabel = binding ? `${binding.binding.provider}/${binding.binding.model}` : `model/${agent.id}`;
+      const primaryKey = `${primaryProvider}:${binding?.binding.baseUrl ?? "default"}`;
+
+      resolvedModels.set(
+        agent.id,
+        new ResilientChatModel({
+          agentId: agent.id,
+          primaryLabel,
+          primaryProvider,
+          primaryKey,
+          primary: primary as unknown as RunnableTarget,
+          fallbackLabel,
+          fallbackProvider,
+          fallbackKey,
+          fallback: fallback as unknown as RunnableTarget | null,
+          maxRetries: options.maxRetries ?? 1,
+          secrets,
+          circuitBreakers: options.circuitBreakers,
+          onFallbackSwitch: options.onFallbackSwitch,
+        }) as unknown as BaseChatModel,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(redactSecrets(msg, secrets));
@@ -143,7 +231,7 @@ export async function createOfficeAgentGraph(options: {
     description: `${agent.name} — ${agent.role}. ${agent.duty}`,
     systemPrompt: buildSystemPrompt(agent),
     model: resolvedModels.get(agent.id)!,
-    tools: artifactTools,
+    tools: toolsForOfficeAgent(agent.id, artifactTools, runTestsTool),
   });
 
   const tier1Leads = directReports(rootAgent.id);
@@ -153,7 +241,7 @@ export async function createOfficeAgentGraph(options: {
       name: lead.id,
       model: resolvedModels.get(lead.id)!,
       systemPrompt: buildSystemPrompt(lead),
-      tools: artifactTools,
+      tools: toolsForOfficeAgent(lead.id, artifactTools, runTestsTool),
       backend,
       subagents: specialists,
     });
@@ -168,7 +256,7 @@ export async function createOfficeAgentGraph(options: {
     name: rootAgent.id,
     model: resolvedModels.get(rootAgent.id)!,
     systemPrompt: buildSystemPrompt(rootAgent),
-    tools: artifactTools,
+    tools: toolsForOfficeAgent(rootAgent.id, artifactTools, runTestsTool),
     backend,
     subagents: tier1SubAgents,
     responseFormat: PhaseOutputSchema as never,
@@ -179,5 +267,6 @@ export async function createOfficeAgentGraph(options: {
     rootAgent,
     secrets,
     agentCount: AGENTS.length,
+    qaToolAgentIds: [...QA_AGENT_IDS],
   };
 }

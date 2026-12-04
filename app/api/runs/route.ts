@@ -1,4 +1,5 @@
 import { handle, json } from "../../../lib/server/http";
+import { guardOperator, guardViewer } from "../../../lib/server/guard";
 import { listRunEntries } from "../../../lib/server/agents/service";
 import { executeAgentRun } from "../../../lib/server/agents/runner";
 import { StartRunRequestSchema } from "../../../lib/server/agents/schemas";
@@ -8,6 +9,9 @@ export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
   return handle(async () => {
+    const auth = guardViewer(request);
+    if (!auth.ok) return auth.response;
+
     const url = new URL(request.url);
     const status = url.searchParams.get("status");
     const limit = Number(url.searchParams.get("limit") ?? 100);
@@ -29,6 +33,9 @@ export async function GET(request: Request) {
  */
 export async function POST(request: Request) {
   return handle(async () => {
+    const auth = guardOperator(request, { rateLimitKey: "runs-start" });
+    if (!auth.ok) return auth.response;
+
     const body = await request.json().catch(() => ({}));
     const parsed = StartRunRequestSchema.safeParse(body);
     if (!parsed.success) {
@@ -47,6 +54,7 @@ export async function POST(request: Request) {
         iterations: parsed.data.iterations,
         autoApprove: parsed.data.autoApprove,
         dryRun: parsed.data.dryRun,
+        budget: parsed.data.budget,
       });
       return json({
         ok: true,

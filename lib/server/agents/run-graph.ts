@@ -45,6 +45,8 @@ export type GateInterruptPayload = {
   /** Human-readable phase summary (what the operator reviews). */
   summary: string;
   artifacts: string[];
+  warnings?: string[];
+  blockers?: string[];
 };
 
 export type GateInterruptDecision = {
@@ -72,6 +74,8 @@ export type GatedRunGraphOptions = {
   runPhase: (step: number, phase: PhaseState) => Promise<PhaseStepResult | void>;
   /** Human-readable summary of the phase a gate belongs to (falls back to a label). */
   gateSummary?: (phaseId: string) => string | undefined;
+  /** Optional warnings & security blockers evaluated when a gate opens. */
+  gateDiagnostics?: (gateId: string) => { warnings: string[]; blockers: string[] };
   onGateOpened?: (payload: GateInterruptPayload) => void;
   onGateDecided?: (gateId: string, decision: GateInterruptDecision) => void;
   onPhase?: (step: number, phase: PhaseState, status: "running" | "completed") => void;
@@ -182,7 +186,12 @@ export function createGatedRunGraph(options: GatedRunGraphOptions) {
         options.onGateDecided?.(gate.id, decision);
       } else {
         const summary = options.gateSummary?.(phase.id) ?? `Phase "${phase.label}" complete.`;
-        const payload = gatePayload(options.run, { ...gate, attempt: state.attempt ?? gate.attempt }, summary, []);
+        const diag = options.gateDiagnostics?.(gate.id);
+        const payload: GateInterruptPayload = {
+          ...gatePayload(options.run, { ...gate, attempt: state.attempt ?? gate.attempt }, summary, []),
+          ...(diag?.warnings?.length ? { warnings: diag.warnings } : {}),
+          ...(diag?.blockers?.length ? { blockers: diag.blockers } : {}),
+        };
         options.onGateOpened?.(payload);
         const resumed: unknown = interrupt(payload);
         decision = isDecision(resumed)
@@ -265,8 +274,12 @@ export function createGatedRunGraph(options: GatedRunGraphOptions) {
 
 export type CompiledGatedRunGraph = ReturnType<typeof createGatedRunGraph>;
 
-export function threadConfig(runId: string): { configurable: { thread_id: string } } {
-  return { configurable: { thread_id: runId } };
+export function threadConfig(
+  runId: string,
+  options: { recursionLimit?: number } = {},
+): { configurable: { thread_id: string }; recursionLimit: number } {
+  const limit = options.recursionLimit ?? (Number(process.env.DEEPAGENTS_RECURSION_LIMIT) || 50);
+  return { configurable: { thread_id: runId }, recursionLimit: limit };
 }
 
 /** Resume payload for a checkpointed gate. Cast keeps the generic graph typing local. */

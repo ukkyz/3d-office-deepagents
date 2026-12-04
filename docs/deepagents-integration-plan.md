@@ -331,8 +331,8 @@ Estimates are for one developer working part-time.
 | **3. Director + SSE + LiveDriver** | stream mapping, normalized events, client driver, mode switch, throttling, cancel | 3–4 d | the 3D office animates real delegations; scripted mode untouched |
 | **4. Gates (HITL)** ✅ | checkpointer, `interrupt()`, gate card, resume, auto-approve, resume after reload | 2 d | a run pauses at G1, waits for the user, and continues on approve; rejecting sends the agents back to rework |
 | **5. Artifacts and playbook** ✅ | render the playbook from real files, artifact register, server-side bundle | 2–3 d | the Playbook/Tests/Scenario tabs and the ZIP reflect what the agents actually wrote |
-| **6. Real test execution** *(optional)* | sandbox backend, `run_tests`, test table from real results, security review | 3–5 d | the Tests tab shows real Playwright outcomes; RED before GREEN is observed, not asserted |
-| **7. Hardening** | auth, rate limits, budgets, fallbacks, LangSmith tracing toggle, Docker, deployment docs | 3–5 d | safe to expose to a small team |
+| **6. Real test execution** ✅ | sandbox backend, `run_tests`, test table from real results, security review | 3–5 d | the Tests tab shows real Playwright outcomes; RED before GREEN is observed, not asserted |
+| **7. Hardening** ✅ | auth, rate limits, budgets, fallbacks, LangSmith tracing toggle, Docker, deployment docs | 3–5 d | safe to expose to a small team |
 
 Phases 0–5 are roughly 3–4 weeks part-time. Phases 4 and 5 shipped together; see §11.
 
@@ -366,10 +366,19 @@ Phases 0–5 are roughly 3–4 weeks part-time. Phases 4 and 5 shipped together;
 
 ## 12. Deployment notes
 
-- **Local:** `npm run dev` runs the API and serves `dist/` on one port.
-- **Docker:** Node 22 image, `runs/` as a volume, keys via environment.
-- **Vercel:** the static `dist/index.html` can stay exactly where it is for simulated mode. The agent server needs long-lived streaming and a stateful checkpointer, which serverless functions handle poorly; the simplest path is a long-running Node host (Railway / Fly / Render) for `/api` with the front end pointing at it through a relative `/api` proxy or `VITE_API_BASE`. A Vercel-only deployment would need Fluid Compute/Node streaming plus an external checkpointer (Postgres) — decide in Phase 7.
-  *(I could not confirm whether a Vercel project is already linked to this repository — the connector rejected the query on a schema mismatch — so check that before Phase 7.)*
+- **Local:** `npm run dev` runs the Next.js UI and API route handlers on one port (`http://localhost:3000`).
+- **Docker:** multi-stage Node 22 `Dockerfile` (non-root `node` user, persistent `/app/runs` & `/app/data` volumes, `HEALTHCHECK` against `/api/health`) plus `docker-compose.yml`. Note: if Docker is unavailable in a sandboxed CI/build environment, image build is skipped there and verified on a Docker-enabled host.
+- **CI:** `.github/workflows/ci.yml` installs dependencies on Node 22, runs `npm run typecheck`, `npm run build`, and the offline Playwright suite.
+- **Vercel:** checked via the Vercel connector (`vercel.list_projects`) — **no Vercel project is linked** to this repository (`projects: []`). The scripted 3D office (`/`) can run anywhere, whereas live DeepAgents runs, filesystem `runs/` persistence, in-flight LangGraph sessions, and Docker/local Playwright execution require a long-running Node host (e.g. Docker / Fly / Railway / Render) rather than ephemeral serverless functions.
+
+### 12.1 Implementation — Phase 6 (Real test execution) and Phase 7 (Hardening)
+
+- **Test runner substrate (`lib/server/agents/test-runner.ts`)**: `LocalTestRunner` (guarded by `DEEPAGENTS_TEST_EXECUTION=local` and `DEEPAGENTS_TEST_ALLOWED_URLS`) and `DockerTestRunner` (`--network none --read-only`, pinned `mcr.microsoft.com/playwright:v1.58.0-noble`, CPU/memory/PID caps, `:ro` workspace mount, actionable error when `docker` binary is absent). Both strip secrets via `sanitizedChildEnv`, enforce wall-clock timeouts with process-tree kills, cap output size, redact via `lib/server/redact.ts`, and persist `TestRunRecord` under `runs/<runId>/tests/<testRunId>.json`.
+- **QA-only tool & RED → GREEN (`tools.ts`, `graph.ts`, `phases.ts`)**: `createRunTestsTool` is bound exclusively to `qori`, `tari`, and `fajar` and writes no artifacts directly. Iteration phases execute RED before model build and GREEN after, setting `tddVerified: true` only when RED failure precedes GREEN pass, and degrading honestly to `provenance: "execution unavailable"` when execution is off or unavailable.
+- **Security review (`security.ts`, `schemas.ts`, `runner.ts`, `gate/route.ts`)**: `scanSecuritySignals` inspects test output and workspace files, labeling origin (`signal` | `model` | `baseline`). `SecurityFindingsArtifactSchema` rejects `approved: true` with unresolved `critical|high` findings, and `POST /api/runs/[id]/gate` blocks G3.n/G4 approval (`409 SECURITY_BLOCKED`) while diagnostics are surfaced on `/runs`.
+- **Test APIs, CLI & UI**: `POST /api/runs/[id]/tests` (`202` with `testRunId`, `409` on in-flight conflict), `GET /api/runs/[id]/tests`, `GET /api/runs/[id]/tests/[testRunId]`, `npm run agent -- tests <runId> [--grep @G3.1]`, and the Tests tab on `/runs`.
+- **Auth & RBAC (`lib/server/auth.ts`, `lib/server/guard.ts`, `app/(console)/layout.tsx`)**: scrypt-hashed credentials (`DEEPAGENTS_ADMIN_*` `operator`, `DEEPAGENTS_VIEWER_*` `viewer`), HMAC-signed `httpOnly` `SameSite=Lax` cookies (`Secure` on HTTPS/prod), `/api/auth/{login,logout,session}`, server-side console auth gate, and authenticated `reviewer` recording on gates. Public scripted 3D demo reads (`/`, `/api/office` GET, `/api/config` GET sanitized, `/api/workflow`, `/api/health`) remain accessible without auth.
+- **Rate limiting, budgets, cancellation, resilience & observability**: sliding-window rate limiter (`429` + `Retry-After`), `RunBudgetAccountant` + phase wall-clock timeouts + `recursionLimit` + `POST /api/runs/[id]/cancel`, `ResilientChatModel` with per-agent `fallback` bindings + `CircuitBreakerRegistry` surfaced on `/api/health`, and `LANGSMITH_TRACING` (off by default) + redacted structured JSON logs (`lib/server/observability.ts`).
 
 ---
 
@@ -429,4 +438,4 @@ Both phases are implemented as an offline-testable runtime, API and console page
 
 ### 11.3 Health check
 
-`GET /api/health` still reports `phase: 1` (it describes which phase surfaces a *provider* configuration; it is unrelated to the delivery roadmap).
+`GET /api/health` is a readiness probe returning package versions, `phase: 7`, database migration status (`db`), writable `runs/` store status (`runStore`), test runner mode/availability (`testRunner`), provider circuit breaker snapshots (`circuitBreakers`), and LangSmith status (`langsmith`) with zero secret exposure.

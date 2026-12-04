@@ -490,10 +490,14 @@ test.describe('runs API', () => {
     const wrongGate = await postJson(`/api/runs/${runId}/gate`, { decision: 'approve', gateId: 'G9' });
     expect(wrongGate.status).toBe(404);
 
-    const approve = await postJson(`/api/runs/${runId}/gate`, {
-      decision: 'approve',
-      reviewer: 'api.operator',
-      note: 'looks good',
+    const approve = await app.asUser('api.operator', 'operator', `/api/runs/${runId}/gate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'approve',
+        reviewer: 'spoofed-reviewer',
+        note: 'looks good',
+      }),
     });
     expect(approve.status).toBe(200);
     const body = await approve.json();
