@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx lib/server/db/migrate.ts",
+    "agent": "tsx lib/server/agents/cli.ts",
     "test": "npm run build && playwright test",
     "test:headed": "npm run build && playwright test --headed"
   },

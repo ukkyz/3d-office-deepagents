@@ -37,3 +37,14 @@ export function capJson(value: unknown, max = 64_000): unknown {
   if (text.length <= max) return value;
   return { truncated: true, bytes: text.length, preview: text.slice(0, max) };
 }
+
+/** Replace any known secret values in a string with [redacted]. */
+export function redactSecrets(text: string, secrets: string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret && secret.length >= 4) {
+      out = out.split(secret).join("[redacted]");
+    }
+  }
+  return out;
+}
