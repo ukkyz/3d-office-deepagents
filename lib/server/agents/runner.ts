@@ -1,9 +1,34 @@
+// Run controller for real (non-scripted) delivery runs.
+//
+// Responsibilities:
+//   - create the run directory and the gate/phase plan;
+//   - compile the gated LangGraph (run-graph.ts) whose phase nodes invoke the
+//     DeepAgents hierarchy (phases.ts → graph.ts);
+//   - persist every transition (phases, gates, checkpoints) to run.json and
+//     trace.jsonl, redacting key material;
+//   - pause at gates and resume on operator decisions, including from a fresh
+//     process that holds no in-memory checkpoint;
+//   - finish by validating artifacts and by rendering the playbook/bundle.
+import type { BaseCheckpointSaver } from "@langchain/langgraph";
+import { redactSecrets } from "../redact";
 import type { AgentConfig } from "../config/store";
 import type { Env } from "../llm/registry";
-import { redactSecrets } from "../redact";
+import { collectArtifacts, describeManifest } from "./artifacts";
 import { createOfficeAgentGraph, inspectAgentGraph, type ModelResolver } from "./graph";
-import { RunManager } from "./runs";
-import type { PhaseOutput, RunMetadata } from "./schemas";
+import { buildGatePlan, gateSummary } from "./gates";
+import { executePhase, type PhaseGraph } from "./phases";
+import {
+  createGatedRunGraph,
+  extractInterrupt,
+  isFailed,
+  normalizeDecision,
+  resumeCommand,
+  threadConfig,
+  type GateInterruptPayload,
+  type GraphEntry,
+} from "./run-graph";
+import { RunManager, applyGateDecision, gateAwaiting, runsRoot } from "./runs";
+import type { GateDecision, GateState, PhaseState, RunMetadata } from "./schemas";
 
 export type RunRequest = {
   title: string;
@@ -15,106 +40,685 @@ export type RunRequest = {
   config?: AgentConfig;
   env?: Env;
   modelResolver?: ModelResolver;
+  /** Approve every gate automatically (headless/demo). */
+  autoApprove?: boolean;
+  /** Maximum reviews per gate before the run fails. */
+  maxGateAttempts?: number;
+  /** Injected checkpointer (tests); one in-memory saver per run otherwise. */
+  checkpointer?: BaseCheckpointSaver;
 };
 
 export type RunResult = {
   run: RunMetadata;
   dir: string;
-  structuredResponse?: PhaseOutput;
+  structuredResponse?: unknown;
+  awaitingGate?: GateInterruptPayload | null;
+  artifacts?: string[];
 };
 
-export async function executeAgentRun(req: RunRequest): Promise<RunResult> {
-  const title = req.title.trim();
-  if (!title) {
-    throw new Error("Request title must not be empty");
-  }
+export type ResumeResult = RunResult;
 
-  const manager = new RunManager(req.runsRoot);
-  const { run, dir } = manager.createRun({
+type LiveSession = {
+  graph: ReturnType<typeof createGatedRunGraph>;
+  manager: RunManager;
+  request: RunRequest;
+};
+
+/**
+ * In-process sessions keyed by runId. A gate decision reuses the live graph so
+ * LangGraph resumes from its own checkpoint; a process restart rebuilds the
+ * graph from the persisted phase index instead (see `resumeWithoutSession`).
+ */
+const sessions = new Map<string, LiveSession>();
+
+export function hasLiveSession(runId: string): boolean {
+  return sessions.has(runId);
+}
+
+/** Clear every in-memory session — used by tests and by the CLI after a run. */
+export function resetRunSessions(): void {
+  sessions.clear();
+}
+
+function managerFor(req: RunRequest, secrets: string[] = []): RunManager {
+  return new RunManager(req.runsRoot ?? runsRoot(), secrets);
+}
+
+function markPhase(run: RunMetadata, step: number, patch: Partial<PhaseState>): RunMetadata {
+  const phases = run.phases.map((phase, index) => (index === step ? { ...phase, ...patch } : phase));
+  return { ...run, phases, stepIndex: step };
+}
+
+function openGate(run: RunMetadata, gateId: string, summary: string, artifacts: string[], attempt: number): RunMetadata | null {
+  const now = new Date().toISOString();
+  const target = run.gates.find((g) => g.id === gateId);
+  // LangGraph replays the gate node on resume; a reviewed attempt must not be
+  // re-opened by that replay (status approved/rejected or an explicit review).
+  if (target && (target.status === "approved" || target.status === "rejected")) return null;
+  if (target && target.reviewedAttempt !== null && target.reviewedAttempt >= attempt) return null;
+  const gates = run.gates.map((gate) =>
+    gate.id === gateId ? { ...gate, status: "awaiting_approval" as const, openedAt: now } : gate,
+  );
+  const phases = run.phases.map((phase) =>
+    phase.id === target?.phaseId
+      ? { ...phase, status: "awaiting_approval" as const, summary, artifacts, finishedAt: now }
+      : phase,
+  );
+  return { ...run, gates, phases, status: "awaiting_approval", currentGateId: gateId };
+}
+
+function checkpoint(run: RunMetadata, phaseId: string, status: string, gateId: string | null = null): RunMetadata {
+  return {
+    ...run,
+    checkpoints: [
+      ...run.checkpoints,
+      { at: new Date().toISOString(), step: run.stepIndex, phaseId, status, gateId },
+    ].slice(-120),
+  };
+}
+
+/** Agent graph factory for one run: models resolve once, artifacts are traced. */
+function graphFactory(args: {
+  req: RunRequest;
+  runId: string;
+  runDir: string;
+  manager: RunManager;
+  secretsRef: { value: string[] };
+  onArtifact?: (relPath: string) => void;
+}) {
+  const { req, runId, runDir, manager, secretsRef } = args;
+  let cached: Promise<PhaseGraph> | null = null;
+  return async (): Promise<PhaseGraph> => {
+    if (!cached) {
+      cached = (async () => {
+        const graph = await createOfficeAgentGraph({
+          runDir,
+          config: req.config,
+          env: req.env,
+          modelResolver: req.modelResolver,
+          onArtifactWritten: (relPath) => {
+            args.onArtifact?.(relPath);
+            manager.appendTrace(runId, { event: "artifact_written", path: relPath }, secretsRef.value);
+          },
+        });
+        secretsRef.value = graph.secrets;
+        manager.withSecrets(graph.secrets);
+        return {
+          invoke: async (input, config) => {
+            const aria = graph.aria as unknown as {
+              invoke: (input: unknown, config?: unknown) => Promise<Record<string, unknown>>;
+            };
+            const result = await aria.invoke(input, config);
+            return result as { structuredResponse?: never } & Record<string, unknown>;
+          },
+          agentCount: graph.agentCount,
+          secrets: graph.secrets,
+          rootAgentId: graph.rootAgent.id,
+        };
+      })();
+    }
+    return cached;
+  };
+}
+
+/**
+ * Builds the phase callback shared by the initial drive and the rebuild path.
+ * Progress is mirrored into run.json after every phase, so a crash never loses
+ * more than one phase of work.
+ */
+function makePhaseRunner(args: {
+  runId: string;
+  dir: string;
+  manager: RunManager;
+  secretsRef: { value: string[] };
+  createGraph: () => Promise<PhaseGraph>;
+  summaries: Map<string, string>;
+}) {
+  const { runId: id, dir, manager, secretsRef, createGraph, summaries } = args;
+  return async (step: number, phase: PhaseState) => {
+    const current = manager.loadRun(id);
+    const plan = buildGatePlan(current.iterations).phases[step];
+    if (!plan) throw new Error(`No phase plan for step ${step} in run ${id}`);
+
+    const execution = await executePhase({
+      run: current,
+      phase: plan,
+      runDir: dir,
+      deps: {
+        createGraph,
+        run: () => manager.loadRun(id),
+        onPhaseStart: () => {
+          manager.mutateRun(id, (r) =>
+            checkpoint(markPhase(r, step, { status: "running", startedAt: new Date().toISOString() }), phase.id, "phase_started"),
+          );
+          manager.appendTrace(id, { event: "phase_started", phaseId: phase.id, step }, secretsRef.value);
+        },
+        onArtifact: (relPath) => {
+          manager.mutateRun(id, (r) => ({
+            ...r,
+            artifacts: [...new Set([...r.artifacts, relPath])].sort(),
+            phases: r.phases.map((p, index) =>
+              index === step && !p.artifacts.includes(relPath) ? { ...p, artifacts: [...p.artifacts, relPath] } : p,
+            ),
+          }));
+        },
+        onSynthesis: (relPath, kind) => {
+          manager.appendTrace(id, { event: "artifact_synthesized", path: relPath, kind }, secretsRef.value);
+          manager.mutateRun(id, (r) => ({ ...r, artifacts: [...new Set([...r.artifacts, relPath])].sort() }));
+        },
+      },
+    });
+
+    manager.mutateRun(id, (r) => {
+      const manifest = collectArtifacts(dir, id);
+      const written = manifest.files.map((f) => f.path);
+      const phases = r.phases.map((p, index) =>
+        index === step ? { ...p, summary: execution.summary, artifacts: written } : p,
+      );
+      return checkpoint({ ...r, phases, artifacts: written, stepIndex: step }, phase.id, "phase_completed");
+    });
+    manager.appendTrace(
+      id,
+      {
+        event: "phase_completed",
+        phaseId: phase.id,
+        summary: execution.summary,
+        missing: execution.missingAfter,
+        degraded: execution.degraded ?? null,
+      },
+      secretsRef.value,
+    );
+    summaries.set(phase.id, execution.summary);
+    return { summary: execution.summary };
+  };
+}
+
+/** Event hooks shared by both graph-driving paths. */
+function gateHooks(runId: string, manager: RunManager, secretsRef: { value: string[] }) {
+  return {
+    onGateOpened: (payload: GateInterruptPayload) => {
+      const id = runId;
+      const opened = manager.mutateRun(id, (current) => {
+        const next = openGate(current, payload.gateId, payload.summary, payload.artifacts, payload.attempt);
+        return next ? checkpoint(next, payload.phaseId, "gate_opened", payload.gateId) : current;
+      });
+      if (opened.gates.find((g) => g.id === payload.gateId)?.reviewedAttempt === payload.attempt) return;
+      manager.appendTrace(
+        id,
+        {
+          event: "gate_opened",
+          gateId: payload.gateId,
+          gateName: payload.gateName,
+          phaseId: payload.phaseId,
+          attempt: payload.attempt,
+          criteria: payload.criteria,
+          requires: payload.requires,
+          summary: payload.summary,
+        },
+        secretsRef.value,
+      );
+      // LangGraph has not returned yet; flush the pause line now so a reader of
+      // trace.jsonl sees gate_opened followed by run_paused, in that order.
+      manager.appendTrace(id, { event: "run_paused", gateId: payload.gateId, attempt: payload.attempt }, secretsRef.value);
+    },
+    onGateDecided: (gateId: string, decided: GateDecision) => {
+      const id = runId;
+      const outcome = manager.mutateRun(id, (current) => {
+        const gate = current.gates.find((g) => g.id === gateId);
+        const recorded = gate?.history.some((h) => h.at === decided.at && h.reviewer === decided.reviewer && h.decision === decided.decision);
+        // resumeRun() already traced + checkpointed this decision before resume.
+        if (recorded) return current;
+        // A gate that is already awaiting the next review (the API resumed a
+        // rejection) must not be closed again by the replay of that decision.
+        if (gate?.status === "awaiting_approval" && decided.decision === "reject") return current;
+        const rework = decided.decision === "reject" && (gate?.attempt ?? 1) < current.maxGateAttempts;
+        const verb = decided.decision === "approve" ? "approved" : "rejected";
+        const applied = applyGateDecision(current, gateId, { ...decided }, { rework });
+        // A phase is not "awaiting_approval" once its gate has been signed.
+        const phases = applied.phases.map((phase) =>
+          phase.id === gate?.phaseId && phase.status === "awaiting_approval"
+            ? { ...phase, status: decided.decision === "approve" ? ("completed" as const) : ("rejected" as const) }
+            : phase,
+        );
+        return checkpoint({ ...applied, phases }, gate?.phaseId ?? "unknown", `gate_${verb}`, gateId);
+      });
+      const alreadyRecorded = outcome.gates.find((g) => g.id === gateId)?.history.some((h) => h.at === decided.at);
+      if (!alreadyRecorded) return;
+      manager.appendTrace(
+        id,
+        {
+          event: decided.decision === "approve" ? "gate_approved" : "gate_rejected",
+          gateId,
+          reviewer: decided.reviewer,
+          note: decided.note,
+          at: decided.at,
+        },
+        secretsRef.value,
+      );
+    },
+    onPhase: (step: number, phase: PhaseState, status: "running" | "completed") => {
+      if (status !== "completed") return;
+      const id = runId;
+      manager.mutateRun(id, (r) => markPhase(r, step, { status: "completed", finishedAt: new Date().toISOString() }));
+    },
+  };
+}
+
+function hydrateManager(manager: RunManager, id: string): RunManager {
+  return manager.bind(id);
+}
+
+/* ------------------------------------------------------------------ */
+/* Entry point: start (or continue) a run                              */
+/* ------------------------------------------------------------------ */
+
+export async function executeAgentRun(req: RunRequest): Promise<RunResult> {
+  const title = req.title?.trim();
+  if (!title) throw new Error("Request title must not be empty");
+
+  const manager = managerFor(req);
+  const { run: created, dir } = manager.createRun({
     runId: req.runId,
     title,
     requestType: req.requestType ?? "new-app",
     iterations: req.iterations ?? 1,
     status: req.dryRun ? "dry-run" : "running",
+    autoApprove: req.autoApprove ?? false,
+    maxGateAttempts: req.maxGateAttempts ?? 3,
   });
+  hydrateManager(manager, created.runId);
 
   if (req.dryRun) {
     const nodes = await inspectAgentGraph({ config: req.config, env: req.env });
-    manager.appendTrace(run.runId, {
+    manager.appendTrace(created.runId, {
       event: "dry_run",
       agentCount: nodes.length,
       configuredCount: nodes.filter((n) => n.binding?.configured).length,
     });
-    const updated = manager.updateRun(run.runId, {
+    const updated = manager.updateRun(created.runId, {
       status: "dry-run",
       agentsInvolved: nodes.map((n) => n.id),
       summary: `Dry run inspected ${nodes.length} agents.`,
     });
-    return { run: updated, dir };
+    return { run: updated, dir, artifacts: [], awaitingGate: null };
   }
 
-  const artifactsWritten = new Set<string>();
-  let secrets: string[] = [];
+  manager.appendTrace(created.runId, {
+    event: "run_started",
+    title: created.title,
+    requestType: created.requestType,
+    iterations: created.iterations,
+    autoApprove: created.autoApprove,
+  });
 
+  return runFrom({ req, manager, run: created, dir, entry: { type: "start" }, predecided: {} });
+}
+
+/** Compiles the gated graph for `run` and drives it from `entry`. */
+async function runFrom(args: {
+  req: RunRequest;
+  manager: RunManager;
+  run: RunMetadata;
+  dir: string;
+  entry: GraphEntry;
+  predecided: Record<string, GateDecision>;
+  /** Existing session graph to reuse (live resume). */
+  existingGraph?: ReturnType<typeof createGatedRunGraph>;
+  resume?: ReturnType<typeof resumeCommand>;
+}): Promise<RunResult> {
+  const { req, manager, dir, entry } = args;
+  const run = args.run;
+  const runId = run.runId;
+  hydrateManager(manager, runId);
+  const secretsRef = { value: [] as string[] };
+  const summaries = new Map<string, string>();
+  // Rebuilt graphs start from the summaries persisted by earlier phases.
+  for (const phase of run.phases) if (phase.summary) summaries.set(phase.id, phase.summary);
+  const createGraph = graphFactory({ req, runId, runDir: dir, manager, secretsRef });
+  const hooks = gateHooks(runId, manager, secretsRef);
+
+  const graph =
+    args.existingGraph ??
+    createGatedRunGraph({
+      run,
+      entry,
+      predecided: Object.fromEntries(Object.entries(args.predecided).map(([id, d]) => [id, normalizeDecision(d)])),
+      autoApprove: req.autoApprove ?? run.autoApprove,
+      maxGateAttempts: run.maxGateAttempts,
+      checkpointer: req.checkpointer,
+      runPhase: makePhaseRunner({ runId, dir, manager, secretsRef, createGraph, summaries }),
+      gateSummary: (phaseId: string) => summaries.get(phaseId),
+      ...hooks,
+    });
+
+  sessions.set(runId, { graph, manager, request: req });
+
+  const invoke = graph.invoke.bind(graph) as (input: unknown, config: unknown) => Promise<Record<string, unknown>>;
   try {
-    const graph = await createOfficeAgentGraph({
-      runDir: dir,
-      config: req.config,
-      env: req.env,
-      modelResolver: req.modelResolver,
-      onArtifactWritten: (relPath) => {
-        artifactsWritten.add(relPath);
-        manager.appendTrace(run.runId, { event: "artifact_written", path: relPath }, secrets);
-      },
-    });
-    secrets = graph.secrets;
-
-    manager.appendTrace(
-      run.runId,
-      { event: "run_started", title, requestType: run.requestType, iterations: run.iterations },
-      secrets,
-    );
-
-    const prompt = [
-      `Execute SDLC delivery for request: "${title}"`,
-      `Run ID: ${run.runId}`,
-      `Request type: ${run.requestType}`,
-      `Iterations: ${run.iterations}`,
-      "Coordinate with your Tier 1 leads and Tier 2 specialists, write validated artifacts with write_run_artifact, and return the final PhaseOutput.",
-    ].join("\n");
-
-    const result = await graph.aria.invoke({
-      messages: [{ role: "user", content: prompt }],
-    });
-
-    const structuredResponse = (result as { structuredResponse?: PhaseOutput }).structuredResponse;
-    manager.appendTrace(
-      run.runId,
-      {
-        event: "run_completed",
-        gatePassed: structuredResponse?.gatePassed ?? true,
-        artifactCount: artifactsWritten.size,
-      },
-      secrets,
-    );
-
-    const updated = manager.updateRun(run.runId, {
-      status: "completed",
-      agentsInvolved: [graph.rootAgent.id],
-      artifacts: [...artifactsWritten],
-      summary: structuredResponse?.summary ?? "Run completed.",
-    });
-
-    return { run: updated, dir, structuredResponse };
+    const result = args.resume ? await invoke(args.resume, threadConfig(runId)) : await invoke({}, threadConfig(runId));
+    const interrupt = extractInterrupt(result);
+    if (interrupt) {
+      const current = manager.loadRun(runId);
+      return { run: current, dir, awaitingGate: interrupt, artifacts: current.artifacts };
+    }
+    const failed = isFailed(result);
+    if (failed) return failRun({ manager, dir, runId, message: failed, gateFailure: true });
+    return completeRun({ manager, dir, runId, result });
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    const safeMsg = redactSecrets(rawMsg, secrets);
-    manager.appendTrace(run.runId, { event: "run_failed", error: safeMsg }, secrets);
-    const updated = manager.updateRun(run.runId, {
-      status: "failed",
-      artifacts: [...artifactsWritten],
-      error: safeMsg,
-    });
-    throw Object.assign(new Error(safeMsg), { run: updated, dir });
+    const message = err instanceof Error ? err.message : String(err);
+    return failRun({ manager, dir, runId, message });
   }
 }
+
+function applyRejectedPending(run: RunMetadata): RunMetadata {
+  return {
+    ...run,
+    gates: run.gates.map((gate) =>
+      gate.status === "awaiting_approval" ? { ...gate, status: "rejected" as const } : gate,
+    ),
+  };
+}
+
+function failRun(args: {
+  manager: RunManager;
+  dir: string;
+  runId: string;
+  message: string;
+  gateFailure?: boolean;
+}): RunResult {
+  const { manager, dir, runId, message } = args;
+  const safeMsg = redactSecrets(message, manager.secrets);
+  manager.appendTrace(runId, { event: "run_failed", error: safeMsg, gateFailure: args.gateFailure ?? false });
+  const run = manager.mutateRun(runId, (r) => {
+    const current = r.status === "awaiting_approval" || r.currentGateId ? applyRejectedPending(r) : r;
+    return { ...current, status: "failed" as const, error: safeMsg, currentGateId: null };
+  });
+  sessions.delete(runId);
+  throw Object.assign(new Error(safeMsg), { run, dir });
+}
+
+function completeRun(args: {
+  manager: RunManager;
+  dir: string;
+  runId: string;
+  result: Record<string, unknown>;
+}): RunResult {
+  const { manager, dir, runId, result } = args;
+  const manifest = collectArtifacts(dir, runId);
+  const structured = (result as { structuredResponse?: unknown }).structuredResponse;
+  manager.appendTrace(runId, {
+    event: "run_completed",
+    artifactCount: manifest.files.length,
+    complete: manifest.complete,
+    artifacts: describeManifest(manifest),
+  });
+  const current = manager.loadRun(runId);
+  const counts = gateSummary(current.gates);
+  const summary =
+    (structured as { summary?: string } | undefined)?.summary ??
+    current.phases.at(-1)?.summary ??
+    `Delivery completed. Gates approved: ${counts.approved}/${current.gates.length}.`;
+  const run = manager.mutateRun(runId, (r) =>
+    checkpoint(
+      {
+        ...r,
+        status: "completed",
+        artifacts: manifest.files.map((f) => f.path),
+        summary,
+        currentGateId: null,
+        stepIndex: r.phases.length,
+        phases: r.phases.map((p) =>
+          p.status === "awaiting_approval" || (p.status === "running" && r.gates.find((g) => g.id === p.gateId)?.status === "approved")
+            ? { ...p, status: "completed" as const }
+            : p,
+        ),
+      },
+      r.phases.at(-1)?.id ?? "release",
+      "run_completed",
+    ),
+  );
+  sessions.delete(runId);
+  return { run, dir, structuredResponse: structured, artifacts: run.artifacts };
+}
+
+/* ------------------------------------------------------------------ */
+/* Resume: operator gate decisions                                     */
+/* ------------------------------------------------------------------ */
+
+export type ResumeRequest = {
+  runId: string;
+  gateId?: string;
+  decision: "approve" | "reject";
+  reviewer?: string;
+  note?: string;
+  runsRoot?: string;
+  env?: Env;
+  config?: AgentConfig;
+  modelResolver?: ModelResolver;
+  autoApprove?: boolean;
+};
+
+export async function resumeRun(request: ResumeRequest): Promise<ResumeResult> {
+  const manager = hydrateManager(managerFor({ title: "", runsRoot: request.runsRoot }), request.runId);
+  const run = manager.loadRun(request.runId);
+  if (run.status === "completed" || run.status === "failed" || run.status === "dry-run") {
+    throw new Error(`Run ${run.runId} is "${run.status}" and accepts no more gate decisions`);
+  }
+  const pendingGate = gateAwaiting(run, request.gateId ?? run.currentGateId);
+  const decided: GateDecision = {
+    decision: request.decision,
+    reviewer: request.reviewer?.trim() || "operator",
+    note: request.note ?? "",
+    at: new Date().toISOString(),
+  };
+  manager.appendTrace(run.runId, {
+    event: "gate_decision_received",
+    gateId: pendingGate.id,
+    decision: decided.decision,
+    reviewer: decided.reviewer,
+    note: decided.note,
+  });
+
+  const live = sessions.get(run.runId);
+  const rework = decided.decision === "reject" && pendingGate.attempt < run.maxGateAttempts;
+
+  if (live) {
+    // Persist the decision first, then let LangGraph resume inside the gate node.
+    // The gate node replays that decision on resume, so `onGateDecided` treats it
+    // as already recorded and only the checkpoint is added here.
+    manager.appendTrace(run.runId, {
+      event: decided.decision === "approve" ? "gate_approved" : "gate_rejected",
+      gateId: pendingGate.id,
+      reviewer: decided.reviewer,
+      note: decided.note,
+      at: decided.at,
+    });
+    const next = manager.mutateRun(run.runId, (current) => {
+      const applied = applyGateDecision(current, pendingGate.id, decided, { rework: decided.decision === "reject" && rework });
+      const resolvedPhases = applied.phases.map((phase) =>
+        phase.id === pendingGate.phaseId && phase.status === "awaiting_approval" && decided.decision === "approve"
+          ? { ...phase, status: "completed" as const }
+          : phase,
+      );
+      // A rejection that will be reworked re-opens the gate immediately, so the
+      // next operator review is queued while the phase runs again.
+      const gates =
+        decided.decision === "reject" && rework
+          ? applied.gates.map((gate) =>
+              gate.id === pendingGate.id
+                ? { ...gate, status: "awaiting_approval" as const, openedAt: new Date().toISOString(), decision: null, decidedAt: null }
+                : gate,
+            )
+          : applied.gates;
+      return checkpoint(
+        { ...applied, gates, phases: resolvedPhases, status: "running" as const, currentGateId: null },
+        pendingGate.phaseId,
+        decided.decision === "approve" ? "gate_approved" : "gate_rejected",
+        pendingGate.id,
+      );
+    });
+    if (decided.decision === "reject" && !rework) {
+      return failRun({
+        manager,
+        dir: manager.runDir(run.runId),
+        runId: run.runId,
+        message: `Gate ${pendingGate.id} rejected by ${decided.reviewer}: ${decided.note || "no note"}`,
+        gateFailure: true,
+      });
+    }
+    return runFrom({
+      req: live.request,
+      manager,
+      run: next,
+      dir: manager.runDir(run.runId),
+      entry: { type: "start" },
+      predecided: {},
+      existingGraph: live.graph,
+      resume: resumeCommand(decided),
+    });
+  }
+
+  return resumeWithoutSession({ manager, run, pendingGate, decided, request, rework });
+}
+
+/**
+ * A gate decision arrives with no in-memory session (CLI in a new process, a
+ * dev-server restart, an API call after eviction). The persisted RunMetadata is
+ * the source of truth, so the remaining phases run on a rebuilt graph: earlier
+ * gates are pre-decided from their recorded decisions and the reviewed gate
+ * returns the new decision without re-prompting.
+ */
+async function resumeWithoutSession(args: {
+  manager: RunManager;
+  run: RunMetadata;
+  pendingGate: GateState;
+  decided: GateDecision;
+  request: ResumeRequest;
+  rework: boolean;
+}): Promise<ResumeResult> {
+  const { manager, pendingGate, decided, request, rework } = args;
+  const runId = args.run.runId;
+  const dir = manager.runDir(runId);
+
+  if (decided.decision === "reject" && !rework) {
+    manager.mutateRun(runId, (current) => applyGateDecision(current, pendingGate.id, decided, { rework: false }));
+    return failRun({
+      manager,
+      dir,
+      runId,
+      message: `Gate ${pendingGate.id} rejected by ${decided.reviewer}: ${decided.note || "no note"}`,
+      gateFailure: true,
+    });
+  }
+
+  manager.appendTrace(runId, {
+    event: decided.decision === "approve" ? "gate_approved" : "gate_rejected",
+    gateId: pendingGate.id,
+    reviewer: decided.reviewer,
+    note: decided.note,
+    at: decided.at,
+    mode: "rebuilt",
+  });
+
+  let run = manager.mutateRun(runId, (current) => {
+    // Record the decision, then re-open the gate for the graph to consume.
+    const recorded = checkpoint(
+      applyGateDecision(current, pendingGate.id, decided, { rework }),
+      pendingGate.phaseId,
+      decided.decision === "approve" ? "gate_approved" : "gate_rejected",
+      pendingGate.id,
+    );
+    const gates = recorded.gates.map((gate) =>
+      gate.id === pendingGate.id
+        ? {
+            ...gate,
+            attempt: rework ? gate.attempt + 1 : gate.attempt,
+            // Stay approved: the replayed graph answers this gate from the
+            // predecided map instead of opening it again.
+            status: rework ? ("awaiting_approval" as const) : ("approved" as const),
+            decision: rework ? null : gate.decision,
+            decidedAt: rework ? null : gate.decidedAt,
+            openedAt: rework ? new Date().toISOString() : gate.openedAt,
+          }
+        : gate,
+    );
+    return {
+      ...recorded,
+      gates,
+      status: "running" as const,
+      currentGateId: null,
+      phases: recorded.phases.map((phase) =>
+        phase.id === pendingGate.phaseId
+          ? { ...phase, status: rework ? ("running" as const) : decided.decision === "approve" ? ("completed" as const) : ("rejected" as const) }
+          : phase,
+      ),
+    };
+  });
+
+  const gatePhaseIndex = run.phases.findIndex((p) => p.id === pendingGate.phaseId);
+  const gatePosition = (id: string) => {
+    const gate = run.gates.find((g) => g.id === id);
+    return gate ? run.phases.findIndex((p) => p.id === gate.phaseId) : Number.MAX_SAFE_INTEGER;
+  };
+  const reviewedPosition = gatePosition(pendingGate.id);
+  const predecided: Record<string, GateDecision> = {};
+  for (const gate of run.gates) {
+    // The graph replays from the phase *before* the reviewed gate, so any gate
+    // at or before that point has already had its decision applied to run.json.
+    if (gate.id !== pendingGate.id && gate.decision && gatePosition(gate.id) < reviewedPosition) {
+      predecided[gate.id] = gate.decision;
+    }
+  }
+  if (!rework) {
+    // The operator's decision answers the reviewed gate on the replayed path.
+    predecided[pendingGate.id] = decided;
+  }
+
+  const entry: GraphEntry = rework
+    ? { type: "phase", phaseId: pendingGate.phaseId }
+    : nextPhaseEntry(run, gatePhaseIndex);
+
+  // Phases before the entry are history; mark them completed so the console
+  // and the playbook do not show them as pending.
+  const entryIndex = entry.type === "phase" ? run.phases.findIndex((p) => p.id === entry.phaseId) : 0;
+  run = manager.mutateRun(runId, (current) => ({
+    ...current,
+    phases: current.phases.map((phase, index) =>
+      index < entryIndex && phase.status === "pending" ? { ...phase, status: "completed" as const } : phase,
+    ),
+    stepIndex: Math.max(0, entryIndex),
+  }));
+
+  const req: RunRequest = {
+    title: run.title,
+    requestType: run.requestType,
+    iterations: run.iterations,
+    runId,
+    runsRoot: request.runsRoot,
+    env: request.env,
+    config: request.config,
+    modelResolver: request.modelResolver,
+    autoApprove: request.autoApprove ?? run.autoApprove,
+  };
+  manager.appendTrace(runId, {
+    event: "run_resumed",
+    gateId: pendingGate.id,
+    decision: decided.decision,
+    reviewer: decided.reviewer,
+    mode: "rebuilt",
+  });
+  return runFrom({ req, manager, run, dir, entry, predecided });
+}
+
+function nextPhaseEntry(run: RunMetadata, gatePhaseIndex: number): GraphEntry {
+  const next = run.phases[gatePhaseIndex + 1];
+  if (next) return { type: "phase", phaseId: next.id };
+  // Approved the last gate: the graph ends, so surface completion directly.
+  const last = run.phases.at(-1);
+  return last ? { type: "phase", phaseId: last.id } : { type: "start" };
+}
+
+/* ------------------------------------------------------------------ */
+/* Inspection helpers                                                  */
+/* ------------------------------------------------------------------ */
+

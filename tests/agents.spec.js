@@ -150,15 +150,19 @@ test.describe("Phase 2: real agent graph & offline runtime", () => {
     const tmpRuns = fs.mkdtempSync(path.join(os.tmpdir(), "office-runs-"));
     const secret = "sk-super-secret-key-9999";
     try {
+      // Phase 4: a real run pauses at the first SDLC gate. `autoApprove` keeps
+      // this Phase 2 test focused on the graph + redaction contract.
       const result = await executeAgentRun({
         title: "Offline verification app",
         runsRoot: tmpRuns,
         config: { default: { provider: "openai", model: "gpt-4o-mini" } },
         env: { OPENAI_API_KEY: secret },
         modelResolver: async () => new MockChatModel({}),
+        autoApprove: true,
       });
 
       expect(result.run.status).toBe("completed");
+      expect(result.run.gates.map((g) => g.id)).toEqual(["G1", "G2", "G3.1", "G4"]);
       expect(fs.existsSync(path.join(result.dir, "run.json"))).toBe(true);
       expect(fs.existsSync(path.join(result.dir, "trace.jsonl"))).toBe(true);
 

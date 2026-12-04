@@ -2,6 +2,11 @@ import Link from "next/link";
 
 const CARDS = [
   {
+    href: "/runs",
+    title: "Delivery runs & gates",
+    text: "Start real agent runs, approve or reject each SDLC gate, inspect persisted artifacts and download the playbook + Playwright bundle.",
+  },
+  {
     href: "/traces",
     title: "AI API traces",
     text: "Every outbound model call with request headers, request body, response and prompt/completion/total token usage.",
