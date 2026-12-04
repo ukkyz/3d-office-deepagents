@@ -13,6 +13,29 @@ export type AuditSummary = {
   warnings?: string[];
 };
 
+export type OfficeZone = {
+  id: string;
+  name: string;
+  c: [number, number];
+  door: "n" | "s";
+  color: number;
+};
+
+export type OfficeAgentConfig = {
+  id: string;
+  name: string;
+  role: string;
+  tier: number;
+  zone: string;
+  boss: string | null;
+  duty: string;
+};
+
+export type OfficeConfig = {
+  zones: Record<string, OfficeZone>;
+  agents: Record<string, OfficeAgentConfig>;
+};
+
 export const bindings = sqliteTable(
   "bindings",
   {
@@ -54,4 +77,35 @@ export const configAudit = sqliteTable("config_audit", {
   action: text("action", { enum: ["seed", "put", "import"] }).notNull(),
   summary: text("summary", { mode: "json" }).$type<AuditSummary>().notNull(),
   actor: text("actor").notNull().default("operator"),
+});
+
+// One row per outbound model call. Headers and bodies are stored with key material
+// redacted; token counts come from the provider's usage payload.
+export const aiTraces = sqliteTable("ai_traces", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  at: integer("at", { mode: "timestamp_ms" }).notNull(),
+  kind: text("kind").notNull().default("probe"),
+  agentId: text("agent_id"),
+  scope: text("scope"),
+  ref: text("ref"),
+  provider: text("provider").notNull(),
+  model: text("model").notNull(),
+  baseUrl: text("base_url"),
+  requestHeaders: text("request_headers", { mode: "json" }).$type<Record<string, string>>().notNull(),
+  requestBody: text("request_body", { mode: "json" }).$type<unknown>().notNull(),
+  responseBody: text("response_body", { mode: "json" }).$type<unknown>(),
+  status: integer("status"),
+  ok: integer("ok", { mode: "boolean" }).notNull(),
+  latencyMs: integer("latency_ms").notNull(),
+  promptTokens: integer("prompt_tokens"),
+  completionTokens: integer("completion_tokens"),
+  totalTokens: integer("total_tokens"),
+  error: text("error"),
+});
+
+// Single-row document (id = 1) with the editable office layout and roster.
+export const officeConfig = sqliteTable("office_config", {
+  id: integer("id").primaryKey(),
+  data: text("data", { mode: "json" }).$type<OfficeConfig>().notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });

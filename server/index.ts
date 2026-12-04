@@ -6,12 +6,24 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { bindingSchema, ConfigError, loadConfig, saveConfig } from "./config/store.js";
 import { dbStatus, displayDatabaseUrl, migrate, openDb } from "./db/client.js";
-import { readProbes, recordProbe } from "./db/repository.js";
+import {
+  clearOfficeConfig,
+  clearTraces,
+  getTrace,
+  listTraces,
+  readOfficeConfig,
+  readProbes,
+  recordProbe,
+  writeOfficeConfig,
+} from "./db/repository.js";
 import type { BindingScope } from "./db/schema.js";
 import { PROVIDERS, PROVIDER_BY_ID } from "./llm/providers.js";
 import { allAgentStatuses, anyConfigured, resolveBinding, type AgentStatus } from "./llm/registry.js";
 import { probeBinding } from "./llm/probe.js";
-import { AGENT_BY_ID, AGENTS } from "./org.js";
+import { AGENT_BY_ID, AGENTS, applyOffice } from "./org.js";
+import { buildAgentContext } from "./context.js";
+import { defaultOfficeConfig, mergeOfficeConfig, OfficeConfigError, parseOfficeConfig } from "./office/config.js";
+import { DELIVERY_WORKFLOW, INTEGRATION_ROADMAP } from "./workflow.js";
 
 const DIST = fileURLToPath(new URL("../dist", import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
@@ -153,8 +165,10 @@ app.post("/api/config/test", async (c) => {
     const detail = parsed.error.issues.map((i) => `${i.path.join(".") || "binding"}: ${i.message}`).join("; ");
     return c.json({ ok: false, error: `invalid binding — ${detail}` }, 400);
   }
-  const result = await probeBinding(parsed.data);
   const target = probeTarget(body, agent?.id ?? null);
+  const result = await probeBinding(parsed.data, {
+    context: { agentId: agent?.id ?? null, scope: target.scope, ref: target.ref, kind: "probe" },
+  });
   await recordProbe(db, target.scope, target.ref, result);
   return c.json({ ...result, agentId: agent?.id ?? null });
 });
@@ -163,6 +177,60 @@ app.get("/api/agents", async (c) => {
   const { agents, configured } = await configView();
   return c.json({ ok: true, count: AGENTS.length, configured, agents, tree: tree(agents) });
 });
+
+app.get("/api/traces", async (c) => {
+  const limit = Number(c.req.query("limit") ?? 100);
+  const traces = await listTraces(await openDb(), Number.isFinite(limit) ? limit : 100);
+  return c.json({ ok: true, count: traces.length, traces });
+});
+
+app.get("/api/traces/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id)) return c.json({ ok: false, error: "invalid trace id" }, 400);
+  const trace = await getTrace(await openDb(), id);
+  if (!trace) return c.json({ ok: false, error: `no trace ${id}` }, 404);
+  return c.json({ ok: true, trace });
+});
+
+app.delete("/api/traces", async (c) => {
+  await clearTraces(await openDb());
+  return c.json({ ok: true });
+});
+
+app.get("/api/office", async (c) => {
+  const saved = await readOfficeConfig(await openDb());
+  return c.json({ ok: true, source: saved ? "db" : "default", config: mergeOfficeConfig(saved) });
+});
+
+app.put("/api/office", async (c) => {
+  const body = await c.req.json().catch(() => undefined);
+  if (body === undefined) return c.json({ ok: false, error: "expected a JSON body" }, 400);
+  try {
+    const config = parseOfficeConfig(body.config ?? body);
+    await writeOfficeConfig(await openDb(), config);
+    applyOffice(config);
+    return c.json({ ok: true, config });
+  } catch (err) {
+    if (err instanceof OfficeConfigError) return c.json({ ok: false, error: err.message }, 400);
+    throw err;
+  }
+});
+
+app.post("/api/office/reset", async (c) => {
+  await clearOfficeConfig(await openDb());
+  const config = defaultOfficeConfig();
+  applyOffice(config);
+  return c.json({ ok: true, config });
+});
+
+app.get("/api/context", async (c) => {
+  const agentId = c.req.query("agentId") ?? "aria";
+  const context = await buildAgentContext(agentId);
+  if (!context) return c.json({ ok: false, error: `unknown agent "${agentId}"` }, 404);
+  return c.json({ ok: true, context });
+});
+
+app.get("/api/workflow", (c) => c.json({ ok: true, delivery: DELIVERY_WORKFLOW, roadmap: INTEGRATION_ROADMAP }));
 
 app.get("/", serveStatic({ path: "./dist/index.html" }));
 app.use("/*", serveStatic({ root: DIST }));
@@ -174,6 +242,7 @@ app.notFound((c) => {
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
 if (isMain) {
   await migrate();
+  applyOffice(mergeOfficeConfig(await readOfficeConfig(await openDb())));
   const { loaded, agents } = await configView();
   for (const warning of loaded.warnings) console.warn("[config]", warning);
   serve({ fetch: app.fetch, port: PORT, hostname: "0.0.0.0" }, (info) => {
