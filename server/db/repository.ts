@@ -6,7 +6,16 @@ import { join } from "node:path";
 import type { AgentConfig, Binding } from "../config/store.js";
 import { CONFIG_FILE, EXAMPLE_FILE, configDir, parseConfig } from "../config/store.js";
 import type { Db } from "./client.js";
-import { bindings, configAudit, probes, type AuditSummary, type BindingScope } from "./schema.js";
+import {
+  aiTraces,
+  bindings,
+  configAudit,
+  officeConfig,
+  probes,
+  type AuditSummary,
+  type BindingScope,
+  type OfficeConfig,
+} from "./schema.js";
 
 export type ProbeRecord = {
   ok: boolean;
@@ -251,4 +260,80 @@ export async function seedIfEmpty(db: Db, options: { dir?: string; actor?: strin
     actor: options.actor ?? "system",
     summary: { source, path, warnings },
   });
+}
+
+export type AiTrace = typeof aiTraces.$inferSelect;
+
+export type TraceInput = {
+  kind: string;
+  agentId?: string | null;
+  scope?: string | null;
+  ref?: string | null;
+  provider: string;
+  model: string;
+  baseUrl?: string | null;
+  requestHeaders: Record<string, string>;
+  requestBody: unknown;
+  responseBody?: unknown;
+  status?: number | null;
+  ok: boolean;
+  latencyMs: number;
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  totalTokens?: number | null;
+  error?: string | null;
+};
+
+export async function recordTrace(db: Db, trace: TraceInput): Promise<void> {
+  await db.insert(aiTraces).values({
+    at: new Date(),
+    kind: trace.kind,
+    agentId: trace.agentId ?? null,
+    scope: trace.scope ?? null,
+    ref: trace.ref ?? null,
+    provider: trace.provider,
+    model: trace.model,
+    baseUrl: trace.baseUrl ?? null,
+    requestHeaders: trace.requestHeaders,
+    requestBody: trace.requestBody,
+    responseBody: trace.responseBody ?? null,
+    status: trace.status ?? null,
+    ok: trace.ok,
+    latencyMs: Math.round(trace.latencyMs),
+    promptTokens: trace.promptTokens ?? null,
+    completionTokens: trace.completionTokens ?? null,
+    totalTokens: trace.totalTokens ?? null,
+    error: trace.error ?? null,
+  });
+}
+
+export async function listTraces(db: Db, limit = 100): Promise<AiTrace[]> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit) || 100, 1), 500);
+  return db.select().from(aiTraces).orderBy(desc(aiTraces.id)).limit(safeLimit);
+}
+
+export async function getTrace(db: Db, id: number): Promise<AiTrace | null> {
+  const rows = await db.select().from(aiTraces).where(eq(aiTraces.id, id)).limit(1);
+  return rows[0] ?? null;
+}
+
+export async function clearTraces(db: Db): Promise<void> {
+  await db.delete(aiTraces);
+}
+
+export async function readOfficeConfig(db: Db): Promise<OfficeConfig | null> {
+  const rows = await db.select().from(officeConfig).where(eq(officeConfig.id, 1)).limit(1);
+  return rows[0]?.data ?? null;
+}
+
+export async function writeOfficeConfig(db: Db, config: OfficeConfig): Promise<void> {
+  const updatedAt = new Date();
+  await db
+    .insert(officeConfig)
+    .values({ id: 1, data: config, updatedAt })
+    .onConflictDoUpdate({ target: officeConfig.id, set: { data: config, updatedAt } });
+}
+
+export async function clearOfficeConfig(db: Db): Promise<void> {
+  await db.delete(officeConfig).where(eq(officeConfig.id, 1));
 }

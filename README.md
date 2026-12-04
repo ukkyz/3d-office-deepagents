@@ -46,12 +46,34 @@ migrations are in `server/db/`; the server migrates at boot, so `npm run dev` wo
       npm run db:generate   # regenerate SQL after editing server/db/schema.ts
       npm run db:migrate    # apply committed migrations to DATABASE_URL
 
+## Console (Next.js)
+
+A Next.js app in `web/` provides the operator pages. It proxies `/api/*` to the Hono server, so the
+browser only ever talks to port 3000.
+
+    npm run dev:all    # API on 8787 + Next.js console on 3000
+    npm run build:web  # production build of the console
+
+- **AI API traces** (`/traces`) — every outbound model call with request headers, request body, response and
+  prompt/completion/total tokens. `Authorization` and other key headers are stored as `[redacted]`.
+- **3D office editor** (`/office`) — edit room names, positions, colours and agent roles/tiers/reporting lines.
+  The 20 agent ids and nine zone ids stay fixed; the layout is stored in the `office_config` table and the
+  3D office applies it on load.
+- **Context** (`/context`) — Mermaid diagram of how an agent's binding, system prompt, tools and run input
+  become one provider request.
+- **Workflow** (`/workflow`) — Mermaid diagrams of the delivery lifecycle, its gates, and the Phase 0–7
+  integration roadmap.
+
+Set `API_URL` for the console proxy if the API is not on `http://127.0.0.1:8787`.
+
 ## Layout
     src/sim/    pure logic: org, nav, analyze (request -> stories), engine (workflow), playbook (md/feature/spec/zip)
     src/view/   Three.js scene, UI, markdown renderer
-    server/     TypeScript API: provider catalog, SQLite config store, binding registry, model factory, probe
+    server/     TypeScript API: provider catalog, SQLite config store, binding registry, model factory, probe,
+                console APIs (traces, office editor, context, workflow)
     server/db/  drizzle schema, committed migrations, client and repository
+    web/        Next.js console: AI traces, office editor, context and workflow Mermaid pages
     config/     agents.example.json (committed seed); agents.json is an optional import, never written
     tests/      engine.spec.js (16 logic tests), office.spec.js (5 browser tests),
                 providers.spec.js (14 server/API tests), db.spec.js (8 persistence tests),
-                providers-ui.spec.js (4 browser tests)
+                console.spec.js (7 console API tests), providers-ui.spec.js (4 browser tests)

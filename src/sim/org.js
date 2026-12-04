@@ -85,6 +85,17 @@ export function homeSlot(def) {
   };
 }
 
+// Immutable snapshot of the shipped layout/roster. The editor can change the live
+// ZONES/AGENTS below, but reset and server-side defaults always come from here.
+export const DEFAULT_OFFICE = {
+  zones: Object.fromEntries(
+    Object.values(ZONES).map((z) => [z.id, { id: z.id, name: z.name, c: [z.c[0], z.c[1]], door: z.door, color: z.color }]),
+  ),
+  agents: Object.fromEntries(
+    RAW.map((a) => [a.id, { id: a.id, name: a.name, role: a.role, tier: a.tier, zone: a.zone, boss: a.boss, duty: a.duty }]),
+  ),
+};
+
 export const AGENTS = RAW.map((a) => ({ ...a, home: homeSlot(a) }));
 export const AGENT_BY_ID = Object.fromEntries(AGENTS.map((a) => [a.id, a]));
 
@@ -105,4 +116,55 @@ export function lobbySlot() {
 
 export function directReports(id) {
   return AGENTS.filter((a) => a.boss === id).map((a) => a.id);
+}
+
+// Applies a saved office document (from /api/office) before the scene is built.
+// Unknown ids are ignored so a stale document can never break the simulation.
+export function applyOfficeConfig(config) {
+  if (!config || typeof config !== 'object') return;
+  let dirty = false;
+  if (config.zones && typeof config.zones === 'object') {
+    for (const [id, patch] of Object.entries(config.zones)) {
+      const zone = ZONES[id];
+      if (!zone || !patch || typeof patch !== 'object') continue;
+      if (typeof patch.name === 'string' && zone.name !== patch.name) { zone.name = patch.name; dirty = true; }
+      if (Array.isArray(patch.c) && patch.c.length === 2) {
+        const c = [Number(patch.c[0]), Number(patch.c[1])];
+        if (Number.isFinite(c[0]) && Number.isFinite(c[1]) && (zone.c[0] !== c[0] || zone.c[1] !== c[1])) {
+          zone.c = c;
+          dirty = true;
+        }
+      }
+      if ((patch.door === 'n' || patch.door === 's') && zone.door !== patch.door) { zone.door = patch.door; dirty = true; }
+      if (Number.isFinite(patch.color) && zone.color !== patch.color) { zone.color = patch.color; dirty = true; }
+    }
+  }
+  if (config.agents && typeof config.agents === 'object') {
+    const ids = new Set(RAW.map((a) => a.id));
+    for (const def of RAW) {
+      const patch = config.agents[def.id];
+      if (!patch || typeof patch !== 'object') continue;
+      for (const key of ['name', 'role', 'duty']) {
+        if (typeof patch[key] === 'string' && def[key] !== patch[key]) { def[key] = patch[key]; dirty = true; }
+      }
+      if (typeof patch.zone === 'string' && ZONES[patch.zone] && def.zone !== patch.zone) {
+        def.zone = patch.zone;
+        dirty = true;
+      }
+      if ((patch.boss === null || (typeof patch.boss === 'string' && ids.has(patch.boss))) && def.boss !== patch.boss) {
+        def.boss = patch.boss;
+        dirty = true;
+      }
+      if (Number.isInteger(patch.tier) && patch.tier >= 0 && patch.tier <= 2 && def.tier !== patch.tier) {
+        def.tier = patch.tier;
+        dirty = true;
+      }
+    }
+  }
+  if (dirty) {
+    const next = RAW.map((a) => ({ ...a, home: homeSlot(a) }));
+    AGENTS.splice(0, AGENTS.length, ...next);
+    for (const key of Object.keys(AGENT_BY_ID)) delete AGENT_BY_ID[key];
+    Object.assign(AGENT_BY_ID, Object.fromEntries(AGENTS.map((a) => [a.id, a])));
+  }
 }
