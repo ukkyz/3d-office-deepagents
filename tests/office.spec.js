@@ -104,7 +104,10 @@ test('3D scene mirrors the engine and clicking an agent selects it', async ({ pa
 
   await page.getByTestId('cam-war').click();
   await page.waitForTimeout(1600);
-  // click an agent in the 3D canvas: pick one whose centre is not hidden behind a neighbour
+  // Click an agent's 3D body. Hide the CSS2D name-tag overlay first: in a
+  // crowded gate meeting neighbouring tags can cover every attendee's centre,
+  // which tests the labels rather than the canvas picking this spec is for.
+  await page.evaluate(() => { window.__sim.view.labels.domElement.style.visibility = 'hidden'; });
   const pt = await page.evaluate(() => {
     const { view, engine } = window.__sim;
     const r = view.renderer.domElement.getBoundingClientRect();
@@ -117,7 +120,7 @@ test('3D scene mirrors the engine and clicking an agent selects it', async ({ pa
       view.ray.setFromCamera({ x: v.x, y: v.y }, view.camera);
       const hit = view.ray.intersectObjects(Object.values(view.agentViews).map((a) => a.grp), true).find((h) => h.object.userData.agentId);
       const px = r.left + ((v.x + 1) / 2) * r.width, py = r.top + ((1 - v.y) / 2) * r.height;
-      const top = document.elementFromPoint(px, py); // a floating name tag may sit above the body
+      const top = document.elementFromPoint(px, py);
       if (top !== view.renderer.domElement) continue;
       if (hit && hit.object.userData.agentId === t.a) return { id: t.a, x: r.left + ((v.x + 1) / 2) * r.width, y: r.top + ((1 - v.y) / 2) * r.height };
     }

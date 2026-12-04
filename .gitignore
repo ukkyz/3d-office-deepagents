@@ -13,8 +13,8 @@ config/agents.json
 test-results/
 playwright-report/
 
-# Next.js console
-web/.next/
-web/tsconfig.tsbuildinfo
-
-web/AGENTS.md
+# Next.js
+.next/
+next-env.d.ts
+tsconfig.tsbuildinfo
+AGENTS.md

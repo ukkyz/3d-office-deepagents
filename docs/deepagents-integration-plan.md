@@ -2,6 +2,8 @@
 
 > Proposal · 2026-12-03 · target `deepagents@1.17.1` (LangChain 1.6.x / LangGraph 1.6+)
 > Scope: turn the scripted 3D office into a real multi-agent harness where **every one of the 20 agents can run on its own AI provider, model, endpoint and key**.
+>
+> **Implementation note (2026-12-04):** Phases 0–1 and the operator console now run in one Next.js App Router application. The legacy `src/`, `server/`, `web/`, `dist/`, Hono, esbuild and standalone-static-server paths mentioned below are historical; current source lives in `app/`, `components/` and `lib/`. Later phases remain a design proposal.
 
 ---
 

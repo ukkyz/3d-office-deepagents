@@ -5,10 +5,10 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { desc, sql } from 'drizzle-orm';
-import { app } from '../server/index.ts';
-import { closeDb, migrate, openDb } from '../server/db/client.ts';
-import { latestAudit, readBindings, readProbes } from '../server/db/repository.ts';
-import { bindings, configAudit } from '../server/db/schema.ts';
+import { app } from './helpers/next-app.ts';
+import { closeDb, migrate, openDb } from '../lib/server/db/client.ts';
+import { latestAudit, readBindings, readProbes } from '../lib/server/db/repository.ts';
+import { bindings, configAudit } from '../lib/server/db/schema.ts';
 
 const DIR = mkdtempSync(join(tmpdir(), 'ai-db-'));
 const DB_PATH = join(DIR, 'test.db');

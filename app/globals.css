@@ -1,0 +1,4 @@
+/* Minimal document reset. Page-specific styles are scoped to .console-root and
+   .office-root so the 3D office and the console never leak styles into each other. */
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #0a0f18; color: #e6edf7; }

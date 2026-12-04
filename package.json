@@ -6,16 +6,12 @@
     "test": "tests"
   },
   "scripts": {
-    "build": "node build.mjs",
-    "serve": "node serve.mjs",
-    "dev": "tsx server/index.ts",
-    "start": "tsx server/index.ts",
-    "dev:web": "npm run dev --workspace web",
-    "build:web": "npm run build --workspace web",
-    "dev:all": "concurrently -k -n api,web \"npm run dev\" \"npm run dev:web\"",
-    "typecheck": "tsc --noEmit -p server/tsconfig.json",
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start -p 3000",
+    "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "tsx server/db/migrate.ts",
+    "db:migrate": "tsx lib/server/db/migrate.ts",
     "test": "npm run build && playwright test",
     "test:headed": "npm run build && playwright test --headed"
   },
@@ -23,7 +19,6 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@hono/node-server": "^2.1.11",
     "@langchain/core": "^1.5.2",
     "@langchain/langgraph": "^1.7.7",
     "@langchain/openai": "^1.8.6",
@@ -31,17 +26,19 @@
     "@playwright/test": "^1.65.2",
     "deepagents": "^1.17.1",
     "drizzle-orm": "^1.0.0-rc.6",
-    "esbuild": "^0.28.2",
-    "hono": "^4.13.23",
     "langchain": "^1.6.10",
+    "mermaid": "^12.4.1",
+    "next": "^16.5.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "three": "^0.187.0",
     "zod": "^4.6.7"
   },
   "type": "module",
-  "workspaces": ["web"],
   "devDependencies": {
     "@types/node": "^26.6.11",
-    "concurrently": "^10.1.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "drizzle-kit": "^1.0.0-rc.6",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
